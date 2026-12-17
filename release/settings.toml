@@ -1,0 +1,8 @@
+display_mode = 'borderless'
+renderer = 'd3d12'
+width = 0
+height = 0
+render_percent = 100
+ssaa = 1
+anisotropic_filtering = 4
+car_shadows = 1
