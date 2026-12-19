@@ -61,7 +61,10 @@ bool Init() {
 static std::vector<uint8_t> g_committed(0x100000, 0);
 
 bool Commit(uint32_t va, uint32_t size) {
-    if (!size || InPhysical(va)) return true;
+    if (!size) return true;
+    // Both physical windows are pre-mapped, but a range may straddle their end.
+    if (InPhysical(va)) return size <= kPhysicalSize - PhysicalFromVirtual(va);
+    if (uint64_t(va) + size > (uint64_t{1} << 32)) return false;
     uint32_t first = va & ~(kPage - 1);
     uint64_t end = (uint64_t(va) + size + kPage - 1) & ~uint64_t(kPage - 1);
     std::lock_guard<std::recursive_mutex> lock(g_lock);
@@ -380,7 +383,8 @@ void FreeStack(uint32_t top) {
 
 uint32_t AllocationSize(uint32_t va) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
-    if (uint32_t s = g_contig.SizeOf(va)) return s;
+    if (InPhysical(va))
+        return g_contig.SizeOf(kContiguousBase + PhysicalFromVirtual(va));
     if (uint32_t s = g_system.SizeOf(va)) return s;
     uint32_t start;
     if (Reservation* r = FindReservation(va, &start)) return r->size - (va - start);

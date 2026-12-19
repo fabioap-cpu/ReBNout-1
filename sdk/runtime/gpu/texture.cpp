@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstring>
 #include <mutex>
-#include <unordered_map>
+#include <iterator>
+#include <map>
 
 #include "core/log.h"
 #include "kernel/kernel.h"
@@ -256,8 +258,18 @@ float DepthTexel(uint32_t fmt, const uint8_t* p) {
 }
 
 std::mutex g_dirty_lock;
-std::unordered_map<uint32_t, uint64_t> g_dirty;
-uint64_t g_epoch = 1;
+// Each boundary stores the epoch up to the next boundary. Keep byte
+// precision: unrelated adjacent textures can occupy the same memory page.
+// A 64-bit endpoint can represent the exclusive end of the guest address space.
+std::map<uint64_t, uint64_t> g_dirty{{0, 0}};
+
+uint32_t TextureAddress(uint32_t va) {
+    if (va - mem::kWriteCombineBase < mem::kPhysicalSize)
+        return mem::kContiguousBase + (va - mem::kWriteCombineBase);
+    return va;
+}
+
+std::atomic<uint64_t> g_epoch{1};
 
 }  // namespace
 
@@ -280,7 +292,23 @@ bool Describe(uint32_t header, TextureDesc& d) {
     if (type != 0x40000 && type != 0x50000) return false;
     // D3DPixelContainer: Common, Data, Lock, Format, Size
     uint32_t fmt = R32(header + 12), size = R32(header + 16);
-    d.data = mem::VirtualFromPhysical(R32(header + 4));
+    // Cache only the decoded layout. Resource headers may be rewritten or
+    // recycled, and two textures can share a layout while using different
+    // storage. Always validate Common above and read Data for this binding.
+    // Lock and reference count have no effect on TextureDesc.
+    struct LayoutSlot {
+        uint64_t key;
+        TextureDesc layout;
+    };
+    static thread_local LayoutSlot layouts[64]{};
+    const uint64_t key = (uint64_t(size) << 32) | fmt;
+    auto& slot = layouts[((fmt ^ size) * 0x9E3779B9u) >> 26];
+    if (key && slot.key == key) {
+        d = slot.layout;
+        d.data = mem::VirtualFromPhysical(R32(header + 4));
+        return true;
+    }
+    d.data = 0;
     // Format: cube bit 2, dimensions bits 4 to 7, format 8 to 15, levels 16 to 19, log2 sizes from bit 20
     d.format = (fmt >> 8) & 0xFF;
     d.cube = fmt & 4;
@@ -300,6 +328,8 @@ bool Describe(uint32_t header, TextureDesc& d) {
         d.linear = !Format(d.format).swizzled && !Format(d.format).compressed;
         d.pitch = d.width * Format(d.format).bits / 8;
     }
+    slot = {key, d};
+    d.data = mem::VirtualFromPhysical(R32(header + 4));
     return true;
 }
 
@@ -433,15 +463,50 @@ void SurfaceSize(const Surface& s, uint32_t& w, uint32_t& h) {
 
 void MarkDirty(uint32_t res) {
     if (!res) return;
-    uint32_t data = mem::VirtualFromPhysical(kernel::R32(res + 4));
+    TextureDesc desc;
+    const bool image = Describe(res, desc);
+    const uint64_t begin = TextureAddress(image ? desc.data : mem::VirtualFromPhysical(kernel::R32(res + 4)));
+    uint32_t size = image ? TotalSize(desc) : 1;
+    if (image && desc.linear && !desc.cube && desc.levels == 1 && desc.height && desc.pitch) {
+        // A subview can start in the middle of a row. Its final pitch
+        // padding does not belong to it and may include the next surface.
+        const auto row = (uint64_t(desc.width) * Format(desc.format).bits + 7) / 8;
+        if (row && row < desc.pitch && size >= desc.pitch) size -= desc.pitch - uint32_t(row);
+    }
+    const uint64_t end = begin + std::max(1u, size);
     std::lock_guard<std::mutex> lock(g_dirty_lock);
-    g_dirty[data] = ++g_epoch;
+    const auto next = g_epoch.load(std::memory_order_relaxed) + 1;
+    // Preserve the tail of the old interval and replace only its overlap.
+    auto after = g_dirty.upper_bound(end);
+    const auto saved = std::prev(after)->second;
+    auto stop = g_dirty.try_emplace(after, end, saved);
+    auto first = g_dirty.insert_or_assign(begin, next).first;
+    g_dirty.erase(std::next(first), stop);
+    g_epoch.store(next, std::memory_order_release);
 }
 
+uint64_t TextureWriteGeneration() { return g_epoch.load(std::memory_order_acquire); }
+
 uint64_t DirtyEpoch(uint32_t data) {
+    return DirtyEpoch(data, 1);
+}
+
+uint64_t DirtyEpoch(uint32_t data, uint32_t bytes) {
+    if (!bytes) return 0;
+    const uint64_t begin = TextureAddress(data);
+    const uint64_t end = begin + bytes;
+    // Consecutive draws usually reuse a render target without a CPU write.
+    struct Query { uint64_t generation, begin, end, epoch; };
+    static thread_local Query last{};
+    const auto generation = TextureWriteGeneration();
+    if (last.generation == generation && last.begin == begin && last.end == end) return last.epoch;
     std::lock_guard<std::mutex> lock(g_dirty_lock);
-    auto it = g_dirty.find(data);
-    return it == g_dirty.end() ? 0 : it->second;
+    auto it = g_dirty.upper_bound(begin);
+    auto epoch = std::prev(it)->second;
+    for (; it != g_dirty.end() && it->first < end; ++it)
+        epoch = std::max(epoch, it->second);
+    last = {generation, begin, end, epoch};
+    return epoch;
 }
 
 bool CopySurfaceMemory(const Surface& src, const Surface& dst, uint32_t count, uint32_t rects, uint32_t points) {

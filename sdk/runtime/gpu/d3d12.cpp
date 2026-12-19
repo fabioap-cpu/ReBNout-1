@@ -5,6 +5,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include "gpu/burnout/NativeOptions.h"
 #include <windows.h>
 #include <d3d12.h>
 #include <d3d12sdklayers.h>
@@ -29,6 +30,7 @@
 #include <backends/imgui_impl_dx12.h>
 #include <backends/imgui_impl_win32.h>
 
+#include <cstdlib>
 #include "app/app.h"
 #include "core/diag.h"
 #include "core/log.h"
@@ -150,6 +152,7 @@ struct Tex {
     uint32_t levels = 1;
     uint64_t sig = 0;
     uint64_t frame = 0;
+    uint64_t generation = 0, last_write = 0;
     uint64_t palette = 0;  // hash of the colours a P8 texture was decoded with
     uint8_t flags = 0;  // Extension::Decoded's
     const Tex* swap = nullptr;  // the texture pack's image drawn in its place
@@ -294,7 +297,7 @@ private:
     bool CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, uint64_t key);
     void UploadTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, const uint8_t* p, const uint32_t* colours,
                        bool same);
-    void UploadTextureLevel(Tex& tx, uint32_t f, uint32_t l, const std::vector<uint8_t>& px, uint32_t pitch);
+    void UploadTextureLevel(Tex& tx, uint32_t f, uint32_t l, const uint8_t* px, size_t size, uint32_t pitch);
     void LatchPackKey(Tex& tx, const TextureDesc& d, const FormatInfo& fi, const uint32_t* colours);
     void LatchPackImage(Tex& tx);
     void CreatePackTexture(Tex& r, const texturedumper::Image& img);
@@ -456,6 +459,15 @@ private:
     std::unordered_map<uint64_t, ComPtr<ID3DBlob>> blobs_;
     std::unordered_map<uint64_t, uint64_t> shader_src_;  // vertex and pixel program keys to source hash
     std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> psos_;
+    // Immutable pipeline objects live in psos_ for the device lifetime. Compare
+    // both complete descriptors before bypassing translation and shader lookup.
+    struct ReadyDraw {
+        PixelKey pixel{};
+        PsoKey pipeline{};
+        ID3D12PipelineState* object = nullptr;
+    };
+    std::array<ReadyDraw, 128> ready_draws_{};
+    uint64_t fast_hits_ = 0, fast_total_ = 0;
     std::unordered_map<uint64_t, uint32_t> samplers_;
     uint32_t smp_used_ = 0;
     std::unordered_map<uint64_t, Target> targets_;
@@ -911,7 +923,7 @@ Target* D3D12Backend::EnsureTarget(const Surface& s, bool depth) {
     t.data = slot.data;
     t.bytes = GuestPitch(slot.gw) * slot.gh;
     if (depth) t.bytes = slot.gw * slot.gh * 4;
-    t.epoch = DirtyEpoch(slot.data);
+    t.epoch = DirtyEpoch(slot.data, t.bytes);
     t.sig = MemSig(slot.data, t.bytes);
     auto& ref = targets_[slot.key] = std::move(t);
     return &ref;
@@ -1063,7 +1075,7 @@ void D3D12Backend::UploadTarget(Target& t, const Surface& s) {
     float mul = 1 / t.range;
     Blit(tex.Get(), kBgra, uv, {.alpha = true, .mul = mul, .rtv = t.fmt, .over = over});
     CurrentFrame().garbage.push_back(tex);
-    t.epoch = DirtyEpoch(t.data);
+    t.epoch = DirtyEpoch(t.data, t.bytes);
     t.sig = MemSig(t.data, t.bytes);
 }
 
@@ -1129,11 +1141,40 @@ void D3D12Backend::Blit(ID3D12Resource* src, DXGI_FORMAT fmt, const float uvrect
     DrawFullScreen(EnsureBlitPipeline(o.rtv, o.over), cb.gpu, slot, si);
 }
 
+#ifdef BO2_LOCAL_STAGES
+// Build-local D3D12 shaders. Keys include the vertex declaration, decoding,
+// state and quad/sprite classification. Never reuse these with an extension.
+struct LocalStage {
+    uint64_t key, source;
+    bool vertex;
+    const unsigned char* data;
+    size_t bytes;
+};
+#include "bo2_dxbc.inc"
+static ID3DBlob* LocalShader(uint64_t key, bool vertex, uint64_t& hash,
+                            std::unordered_map<uint64_t, ComPtr<ID3DBlob>>& cache) {
+    static const bool enabled = ::burnout::NativeOption("BO2_NATIVE_MATERIALS");
+    if (!enabled || !g_reversed_depth || g_shader_hooks) return nullptr;
+    for (const auto& entry : stages) {
+        if (entry.key != key || entry.vertex != vertex) continue;
+        auto& code = cache[entry.source];
+        if (!code) {
+            if (FAILED(D3DCreateBlob(entry.bytes, &code))) return nullptr;
+            std::memcpy(code->GetBufferPointer(), entry.data, entry.bytes);
+        }
+        hash = entry.source;
+        return code.Get();
+    }
+    return nullptr;
+}
+#endif
+
 ID3DBlob* D3D12Backend::Compile(const std::string& src, const char* entry, const char* profile, uint64_t& hash) {
     // one source can hold several entry points
     uint64_t profile_seed = Hash(profile, std::strlen(profile));
     uint64_t entry_seed = Hash(entry, std::strlen(entry), profile_seed);
     hash = Hash(src.data(), src.size(), entry_seed);
+
     auto it = blobs_.find(hash);
     if (it != blobs_.end()) return it->second.Get();
     ComPtr<ID3DBlob> code;
@@ -1396,7 +1437,8 @@ ID3D12Resource* D3D12Backend::BindTargetTexture(const State& s, int stage, const
 
 bool SameTexture(const Tex& tx, const TextureDesc& d) {
     return tx.res && tx.d.format == d.format && tx.d.width == d.width && tx.d.height == d.height &&
-           tx.d.depth == d.depth && tx.d.levels == d.levels && tx.d.cube == d.cube && tx.d.pitch == d.pitch;
+           tx.d.depth == d.depth && tx.d.levels == d.levels && tx.d.cube == d.cube && tx.d.pitch == d.pitch &&
+           tx.d.linear == d.linear;
 }
 
 // false when the texture could not be made, its entry dropped
@@ -1433,14 +1475,20 @@ bool D3D12Backend::CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo
 }
 
 void CopyLevelRows(uint8_t* out, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp, UINT rows, UINT64 row_size,
-                   const std::vector<uint8_t>& px, uint32_t pitch) {
+                   const uint8_t* px, size_t size, uint32_t pitch) {
     uint32_t slices = fp.Footprint.Depth;
-    size_t src_rows = pitch ? px.size() / pitch / std::max(slices, 1u) : 0;
+    // Tight BC and BGRA rows can use one copy when no GPU padding is needed.
+    if (pitch && pitch == row_size && pitch == fp.Footprint.RowPitch &&
+        size == size_t(pitch) * rows * slices) {
+        std::memcpy(out, px, size);
+        return;
+    }
+    size_t src_rows = pitch ? size / pitch / std::max(slices, 1u) : 0;
     for (uint32_t z = 0; z < slices; z++) {
         for (uint32_t y = 0; y < rows; y++) {
             uint8_t* dst = out + (size_t(z) * rows + y) * fp.Footprint.RowPitch;
             if (y < src_rows) {
-                std::memcpy(dst, &px[(size_t(z) * src_rows + y) * pitch], std::min<size_t>(pitch, row_size));
+                std::memcpy(dst, px + (size_t(z) * src_rows + y) * pitch, std::min<size_t>(pitch, row_size));
             } else {
                 std::memset(dst, 0, size_t(row_size));
             }
@@ -1448,7 +1496,7 @@ void CopyLevelRows(uint8_t* out, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp, U
     }
 }
 
-void D3D12Backend::UploadTextureLevel(Tex& tx, uint32_t f, uint32_t l, const std::vector<uint8_t>& px,
+void D3D12Backend::UploadTextureLevel(Tex& tx, uint32_t f, uint32_t l, const uint8_t* px, size_t size,
                                       uint32_t pitch) {
     D3D12_RESOURCE_DESC rd = tx.res->GetDesc();
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp;
@@ -1458,7 +1506,7 @@ void D3D12Backend::UploadTextureLevel(Tex& tx, uint32_t f, uint32_t l, const std
     uint32_t sub = f * tx.levels + l;
     dev_->GetCopyableFootprints(&rd, sub, 1, 0, &fp, &rows, &row_size, &bytes);
     Alloc a = Upload(bytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
-    CopyLevelRows(a.cpu, fp, rows, row_size, px, pitch);
+    CopyLevelRows(a.cpu, fp, rows, row_size, px, size, pitch);
     fp.Offset = a.off;
     D3D12_TEXTURE_COPY_LOCATION dl{tx.res.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
     dl.SubresourceIndex = sub;
@@ -1475,10 +1523,28 @@ void D3D12Backend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInfo
     std::vector<uint8_t> px;
     for (uint32_t f = 0; f < faces; f++) {
         for (uint32_t l = 0; l < tx.levels; l++) {
+            // LIN_A8R8G8B8 already stores BGRA bytes. Preserve the source
+            // stride and let CopyLevelRows remove padding. LIN_X8R8G8B8
+            // still needs opaque alpha, so it follows the decoder below.
+            if (!ext_ && d.linear && d.format == 0x12 && !d.cube && d.depth == 1 &&
+                tx.levels == 1 && tx.fmt == DXGI_FORMAT_B8G8R8A8_UNORM &&
+                d.pitch >= size_t(d.width) * 4) {
+                UploadTextureLevel(tx, f, l, p, size_t(d.pitch) * d.height, d.pitch);
+                continue;
+            }
+            // DXT blocks already match BC1/2/3. Copy straight into the D3D12
+            // upload allocation unless an extension needs a decoded vector.
+            if (fi.compressed && !d.linear && !ext_) {
+                const uint32_t w = std::max(d.width >> l, 1u);
+                const uint32_t pitch = ((w + 3) / 4) * fi.bits;
+                const uint8_t* blocks = p + (d.cube ? f * FaceSize(d) : 0) + LevelOffset(d, l);
+                UploadTextureLevel(tx, f, l, blocks, LevelSize(d, l), pitch);
+                continue;
+            }
             uint32_t pitch;
             DecodeLevel(d, l, f, p, colours, px, pitch);
             if (ext_) ext_->Decoded(d, fi, f, l, px, pitch, tx.flags);
-            UploadTextureLevel(tx, f, l, px, pitch);
+            UploadTextureLevel(tx, f, l, px.data(), px.size(), pitch);
         }
     }
     Transition(tx.res.Get(), st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -1506,18 +1572,24 @@ ID3D12Resource* D3D12Backend::BindGuestTexture(const State& s, int stage, const 
     const uint64_t key = uint64_t(palette.va) << 32 | d.data;
     const uint32_t* colours = palette.va ? palette.colours : nullptr;
     Tex& tx = textures_[key];
-    uint32_t total = TotalSize(d);
     bool same = SameTexture(tx, d);
     if (!same && !CreateTexture(tx, d, fi, key)) return nullptr;
-    // cheap change check once per frame: lock epochs plus a sample of the bytes
-    if (tx.frame != presents_ + 1 || !same || tx.palette != palette.hash) {
+    // Inspect the bytes once per frame and after an explicit write. A write
+    // to another texture only requires an epoch lookup, not a byte scan.
+    const auto generation = TextureWriteGeneration();
+    const auto write = tx.generation == generation ? tx.last_write : DirtyEpoch(d.data, TotalSize(d));
+    tx.generation = generation;
+    if (tx.frame != presents_ + 1 || !same || tx.palette != palette.hash || tx.last_write != write) {
+        const bool explicitlyWritten = tx.last_write != write;
+        tx.last_write = write;
         tx.frame = presents_ + 1;
         tx.palette = palette.hash;
         const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
-        auto perf_t = PerfClock::now();
-        uint64_t sig = MemSig(d.data, total) ^ DirtyEpoch(d.data) ^ palette.hash;
-        g_perf.sig += PerfMs(perf_t);
-        if (sig != tx.sig || !same) {
+        auto perf_t = diag::Perf() ? PerfClock::now() : PerfClock::time_point{};
+        const uint32_t total = TotalSize(d);
+        uint64_t sig = MemSig(d.data, total) ^ write ^ palette.hash;
+        if (diag::Perf()) g_perf.sig += PerfMs(perf_t);
+        if (explicitlyWritten || sig != tx.sig || !same) {
             PerfScope perf_up{g_perf.texup};
             g_perf.texups++;
             g_perf.texup_bytes += total;
@@ -1575,7 +1647,10 @@ void D3D12Backend::CreatePackTexture(Tex& r, const texturedumper::Image& img) {
         LOGE("texture pack: a %ux%u image could not be made", img.width, img.height);
         return;
     }
-    for (uint32_t l = 0; l < r.levels; l++) UploadTextureLevel(r, 0, l, img.levels[l].px, img.levels[l].pitch);
+    for (uint32_t l = 0; l < r.levels; l++) {
+        const auto& level = img.levels[l];
+        UploadTextureLevel(r, 0, l, level.px.data(), level.px.size(), level.pitch);
+    }
     D3D12_RESOURCE_STATES st = D3D12_RESOURCE_STATE_COPY_DEST;
     Transition(r.res.Get(), st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 }
@@ -1683,6 +1758,15 @@ void D3D12Backend::EnsureVertexShader(const State& s, const Assembled& a, DrawSh
         sh.vh = vit->second;
         return;
     }
+#ifdef BO2_LOCAL_STAGES
+    if (!ext_ && !cap_.file) {
+        sh.vs_code = LocalShader(sh.vkey, true, sh.vh, blobs_);
+        if (sh.vs_code) {
+            shader_src_[sh.vkey] = sh.vh;
+            return;
+        }
+    }
+#endif
     std::string src = ReversedDepthHlsl(VertexHlsl(s, a, sh));
     sh.vs_code = Compile(sh.quad ? QuadHlsl(std::move(src)) : src, "main", "vs_5_0", sh.vh);
     shader_src_[sh.vkey] = sh.vh;
@@ -1711,7 +1795,25 @@ void D3D12Backend::EnsurePixelShader(const PixelKey& pk, DrawShaders& sh) {
         sh.ph = pit->second;
         return;
     }
-    sh.ps_code = Compile(PixelHlsl(pk), "main", "ps_5_0", sh.ph);
+#ifdef BO2_LOCAL_STAGES
+    if (!ext_ && !cap_.file) {
+        sh.ps_code = LocalShader(sh.pkey, false, sh.ph, blobs_);
+        if (sh.ps_code) {
+            shader_src_[sh.pkey ^ kPixelKeySalt] = sh.ph;
+            return;
+        }
+    }
+#endif
+    static const bool materials = ::burnout::NativeOption("BO2_NATIVE_MATERIALS");
+    if (materials && !ext_) {
+        auto source = BurnoutPixelHlsl(pk);
+        if (!source.empty()) {
+            sh.ps_code = Compile(source, "main", "ps_5_0", sh.ph);
+            if (sh.ps_code && std::getenv("BO2_MATERIAL_TRACE"))
+                LOGR("MATERIAL %016llx", (unsigned long long)sh.pkey);
+        }
+    }
+    if (!sh.ps_code) sh.ps_code = Compile(PixelHlsl(pk), "main", "ps_5_0", sh.ph);
     shader_src_[sh.pkey ^ kPixelKeySalt] = sh.ph;
 }
 
@@ -1753,7 +1855,8 @@ void D3D12Backend::UploadConstants(const State& s, const DrawShaders& sh, const 
     // points: host pixels per console pixel, also keeps them off the far edge pull out of screen passes
     if (k.topo == uint32_t(Topology::Points)) c.surf[3] = TargetScale();
     FillFogConstants(s, sh.prog, c);
-    FillCombinerConstants(s, c);
+    if (s.ps || ext_ || cap_.file) FillCombinerConstants(s, c);
+    else Color(s.rs[kRsTextureFactor], c.tfactor);
     if (ext_) ext_->Constants(reinterpret_cast<float(*)[4]>(vsc), c.ext, bound_rt_, k.blend ? k.src : 1);
     FillDepthConstants(s, sh, k, c);
     bool reads_target = stages.rt[0] || stages.rt[1] || stages.rt[2] || stages.rt[3];
@@ -1988,24 +2091,75 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     // vertex shader
     DrawShaders sh = ClassifyShaders(s, a, count);
     if (sh.prog) EnsureProgramHash(s);
-    sh.vkey = VertexKey(s, a, sh);
-    EnsureVertexShader(s, a, sh);
+    static const bool direct = ::burnout::NativeOption("BO2_NATIVE_MATERIALS");
+    const bool reusable = direct && !ext_ && !cap_.file;
+    // FixedVertexHlsl has no dependency on the declaration address. Share
+    // the world stage across equivalent declarations, retaining every input
+    // offset, format and stream in the D3D12 pipeline key.
+    constexpr uint32_t worldUv[] = {0x2000, 0x2001, 0x2002, 0x2003};
+    const bool world = reusable && g_reversed_depth && !g_shader_hooks &&
+        !sh.prog && !sh.sprite && !sh.quad && !a.pretransformed &&
+        a.regs == 0x20d && a.decode == 0x400 && !sh.fk.light && !sh.fk.types &&
+        !std::memcmp(sh.fk.tex, worldUv, sizeof(worldUv));
+    sh.vkey = world ? 0x2a6fc11689ef8b52ull : VertexKey(s, a, sh);
 
     // stage textures, then the pixel shader made for them
     DrawTextures stages;
     if (!BindStageTexturesAndTargets(s, stages)) return;
     PixelKey pk = MakePixelKey(s, stages.info);
     pk.quad = sh.quad;
-    sh.pkey = Hash(&pk, sizeof(pk));
-    EnsurePixelShader(pk, sh);
-    if (!sh.vs_code || !sh.ps_code) return;
-
-    // pipeline
+    // Keep the original route for captures, extensions and unknown materials.
+    static const bool nativeMasks = ::burnout::NativeOption("BO2_NATIVE_MASKS");
+    if (nativeMasks && !ext_ && !cap_.file && !pk.quad && !s.ps && !pk.programmable &&
+        pk.ff[0][0] > 1 && stages.rt[0] && pk.tex[0].kind == kTex2D &&
+        (pk.tex[0].flags & kTexTarget) && !pk.tex[0].shadow &&
+        SimpleState(s, kMBlendEnable) && SimpleState(s, kMSrcBlend) == 0x306 &&
+        SimpleState(s, kMDestBlend) == 1 && !SimpleState(s, kMZWriteEnable)) {
+        TextureDesc mask;
+        if (s.textures[0] && Describe(s.textures[0], mask) && mask.width == 256 && mask.height == 256) {
+            switch (app::Get().car_shadows) {
+            case 0: pk.mask = PixelKey::Mask::Disabled; break;
+            case 1: pk.mask = PixelKey::Mask::Original; break;
+            case 2: pk.mask = PixelKey::Mask::Soft; break;
+            }
+        }
+    }
+    // Burnout 2's single-stage screen composite. Wide glow taps, alpha tests,
+    // extra stages and programmable shaders keep their full guest semantics.
+    if (nativeMasks && !ext_ && !cap_.file && pk.quad && !pk.programmable && stages.rt[0] &&
+        pk.tex[0].kind == kTex2D && pk.tex[0].flags == kTexTarget && !pk.tex[0].shadow &&
+        !pk.proj && !pk.alphakill && !pk.alphatest && !pk.two_sided && pk.ff[1][0] == 1) {
+        constexpr uint32_t composite[] = {3,0,2,1,2,0,2,1,1};
+        TextureDesc image;
+        if (!std::memcmp(pk.ff[0], composite, sizeof(composite)) && s.textures[0] &&
+            Describe(s.textures[0], image) && image.width == 640 && image.height == 480)
+            pk.mask = PixelKey::Mask::Composite;
+    }
     PsoKey k;
-    BuildPipelineKey(s, a, sh.vh, sh.ph, k);
+    BuildPipelineKey(s, a, sh.vkey, 0, k);
     k.sprite = sh.sprite;
-    ID3D12PipelineState* pso = EnsurePipeline(k, sh.vs_code, sh.ps_code);
-    if (!pso) return;
+    const auto index = (sh.vkey ^ (sh.vkey >> 32) ^ (pk.ff[0][0] * 37u) ^
+                        (k.blend * 13u) ^ k.src ^ (k.zwrite * 61u) ^ pk.alphatest) & 127;
+    auto& saved = ready_draws_[index];
+    ID3D12PipelineState* pso = nullptr;
+    if (reusable && saved.object && saved.pixel == pk &&
+        !std::memcmp(&saved.pipeline, &k, sizeof(k))) {
+        pso = saved.object;
+        if (diag::Perf()) ++fast_hits_;
+    } else {
+        EnsureVertexShader(s, a, sh);
+        sh.pkey = Hash(&pk, sizeof(pk));
+        EnsurePixelShader(pk, sh);
+        if (!sh.vs_code || !sh.ps_code) return;
+        PsoKey compiled = k;
+        compiled.vs = sh.vh;
+        compiled.ps = sh.ph;
+        pso = EnsurePipeline(compiled, sh.vs_code, sh.ps_code);
+        if (!pso) return;
+        if (reusable) saved = {pk, k, pso};
+        k = compiled;
+    }
+    if (diag::Perf()) ++fast_total_;
     if (ext_) binds_ = {};  // the extension may set anything
     if (pso != binds_.pso) cl_->SetPipelineState(pso);
     binds_.pso = pso;
@@ -2404,7 +2558,13 @@ void D3D12Backend::Present(const Surface& front) {
     ReleaseOldTextures();
     ResetFrame();
     CountFps();
-    if (diag::Perf()) LogPerf();
+    if (diag::Perf()) {
+        LogPerf();
+        if (presents_ % 300 == 0) {
+            LOGR("Direct pipeline hits %llu/%llu", (unsigned long long)fast_hits_, (unsigned long long)fast_total_);
+            fast_hits_ = fast_total_ = 0;
+        }
+    }
     ApplySettings();
 }
 

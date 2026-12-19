@@ -15,6 +15,9 @@
 #include <unordered_set>
 #include <vector>
 
+#ifdef BO2_NATIVE_RENDERER
+#include "app/bo2_geometry.h"
+#endif
 #include "core/log.h"
 #include "cpu/x86_ops.h"
 #include "kernel/kernel.h"
@@ -69,6 +72,17 @@ namespace dispatch {
 bool Load(const std::filesystem::path& dll) {
     HMODULE m = LoadLibraryW(dll.c_str());
     if (!m) return false;
+#ifdef BO2_NATIVE_RENDERER
+    // The preflight scan decides whether to recompile. Check the actual
+    // module's exports before trusting any of its mapping tables.
+    for (const auto& part : app::bo2_geometry::plan) {
+        if (!GetProcAddress(m, std::string(part.marker).c_str())) {
+            LOGE("Game code: missing native geometry export for partition %u", part.number);
+            FreeLibrary(m);
+            return false;
+        }
+    }
+#endif
     g_mappings = reinterpret_cast<const X86FuncMapping*>(GetProcAddress(m, "X86FuncMappings"));
     g_continuations = reinterpret_cast<const uint32_t*>(GetProcAddress(m, "X86Continuations"));
     auto* lo = reinterpret_cast<const uint32_t*>(GetProcAddress(m, "X86CodeBase"));

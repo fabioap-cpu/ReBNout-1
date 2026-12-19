@@ -277,7 +277,7 @@ bool Changed(const TargetBase& t) {
 
 // a lock alone proves nothing, reads lock too: only changed bytes mean the CPU wrote it
 bool LatchCpuWrite(TargetBase& t) {
-    uint64_t e = DirtyEpoch(t.data);
+    uint64_t e = DirtyEpoch(t.data, t.bytes);
     if (e <= t.epoch) return false;
     t.epoch = e;
     uint64_t sig = MemSig(t.data, t.bytes);

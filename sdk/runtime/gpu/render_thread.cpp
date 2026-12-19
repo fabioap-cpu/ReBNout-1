@@ -127,7 +127,7 @@ public:
     }
 
     void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) override {
-        auto t = Clock::now();
+        auto t = diag::Perf() ? Clock::now() : Clock::time_point{};
         SendState(s);
         Cmd c{Op::Draw};
         c.a = prim;
@@ -145,7 +145,7 @@ public:
         Use(s.zs.header);
         Written(s.rt);
         if (cur_->cmds.size() >= kBatchCommands) Submit();
-        g_perf_capture_ns += Ns(t);
+        if (diag::Perf()) g_perf_capture_ns += Ns(t);
     }
 
     void Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z, uint32_t stencil) override {

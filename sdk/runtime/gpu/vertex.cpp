@@ -199,6 +199,7 @@ struct Inputs {
     const VertexShader& layout;
     const int* regs;
     int nregs;
+    HostElement formats[16]{};  // Indexed by active input, valid only after RawReadable succeeds.
 };
 
 struct IndexBounds {
@@ -262,10 +263,10 @@ uint32_t StrideOf(const State& s, const VertexShader& layout, const VertexShader
 constexpr uint32_t kStrideAlign = 4;            // the input assembler reads strides in dwords
 constexpr uint32_t kElementOffsetEnd = 0x10000;  // the element offset is stored as uint16_t
 
-bool RawReadable(const State& s, const Inputs& inputs) {
+bool RawReadable(const State& s, Inputs& inputs) {
     for (int k = 0; k < inputs.nregs; k++) {
         const auto& in = inputs.layout.inputs[size_t(inputs.regs[k])];
-        HostElement he = HostFormat(in.type);
+        const HostElement he = HostFormat(in.type);
         uint32_t stride = StrideOf(s, inputs.layout, in);
         bool readable = he.format && stride && stride % kStrideAlign == 0 && in.offset < kElementOffsetEnd &&
                         in.offset % std::min<uint32_t>(he.bytes, 4) == 0;
@@ -274,6 +275,7 @@ bool RawReadable(const State& s, const Inputs& inputs) {
                       in.offset, stride);
             return false;
         }
+        inputs.formats[k] = he;
     }
     return true;
 }
@@ -356,7 +358,7 @@ bool AssembleRaw(const State& s, const Inputs& inputs, const DrawRange& d, Assem
         if (slot[in.stream] < 0) {
             slot[in.stream] = AddRawBuffer(s, inputs.layout, in, d, dense, out);
         }
-        HostElement he = HostFormat(in.type);
+        const auto& he = inputs.formats[k];
         out.elements[size_t(reg)] = {he.format, uint8_t(slot[in.stream]), uint16_t(in.offset)};
         out.decode |= uint64_t(he.decode) << (reg * 4);
     }

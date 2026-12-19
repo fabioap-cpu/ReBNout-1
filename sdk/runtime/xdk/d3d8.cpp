@@ -6,11 +6,14 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include "gpu/burnout/NativeOptions.h"
 #include <windows.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <cwchar>
 #include <iterator>
 #include <map>
@@ -155,11 +158,95 @@ uint32_t g_walk = 0;  // first scratch command not read yet
 uint32_t Dev(uint32_t off) { return R32(kDevice + off); }
 void SetDev(uint32_t off, uint32_t v) { W32(kDevice + off, v); }
 
+// InternalAddRef / InternalRelease in the European build. The device owns
+// bits 19..22. Only a surface's first/last device binding also touches
+// its parent. Decide before either store: destruction must observe the
+// untouched counts and perform its own parent release, GPU wait and free.
+static bool TryBurnoutReference(X86Context& ctx, uint32_t resource, bool acquire) {
+    constexpr uint32_t step = 0x80000, deviceMask = 0x780000, userMask = 0xffff;
+    const auto common = R32(resource);
+    const auto refs = common & deviceMask;
+    // Report only the first rejected condition. Never dereference a parent
+    // for diagnostics if the normal path would have stopped at the child.
+    enum Reason { Empty, Destroy, Misaligned, Alias, ParentEmpty, ParentDestroy, Reasons };
+    const auto fallback = [&](Reason reason, uint32_t parent = 0, uint32_t prior = 0) {
+        if (acquire) return false;
+        static const bool trace = [] {
+            const char* mode = std::getenv("BO2_MATERIAL_TRACE");
+            return mode && mode[0] == '1' && !mode[1];
+        }();
+        if (trace) {
+            static constexpr const char* names[Reasons] = {
+                "empty", "destroy", "misaligned", "alias", "parent-empty", "parent-destroy"
+            };
+            static thread_local unsigned totals[Reasons]{};
+            auto& count = totals[reason];
+            if (++count == 1 || count % 10000 == 0)
+                LOGR("GPU resource Release fallback %s count %u res=%08X common=%08X parent=%08X prior=%08X",
+                     names[reason], count, resource, common, parent, prior);
+        }
+        return false;
+    };
+    if (acquire ? refs == deviceMask : refs == 0) return fallback(Empty);
+    const bool boundary = refs == (acquire ? 0u : step);
+    const bool destroy = !acquire && boundary && !(common & userMask);
+    // At 2171D0 a surface skips both the GPU wait and the data free when
+    // bit 31 is clear. Bits 23..30 do not participate in either decision.
+    // 217180 has no work when the private-data list is empty.
+    constexpr uint32_t ownsSurfaceData = 0x80000000u;
+    const bool surface = (common & 0x70000) == 0x50000;
+    if (destroy && (!surface || (common & ownsSurfaceData) || (resource & 3) || R32(0x2245F4)))
+        return fallback(Destroy);
+    const uint32_t delta = acquire ? step : 0u - step;
+    if (boundary && surface) {
+        const auto parent = R32(resource + 0x14);
+        if (parent) {
+            if ((parent | resource) & 3) return fallback(Misaligned, parent);
+            if (mem::PhysicalFromVirtual(parent) == mem::PhysicalFromVirtual(resource))
+                return fallback(Alias, parent);
+            const auto prior = R32(parent);
+            if (acquire ? (prior & deviceMask) == deviceMask : !(prior & deviceMask))
+                return fallback(ParentEmpty, parent, prior);
+            const auto updated = prior + delta;
+            if (!acquire && !(updated & (deviceMask | userMask)))
+                return fallback(ParentDestroy, parent, prior);
+            W32(parent, updated);
+        }
+    }
+    if (destroy) {
+        // 2173CE passes the header with its final device ref still present.
+        // The game allocator owns that header and may reuse it immediately.
+        CallGuest(ctx, 0x128C2Eu, {resource, 0x24800000u});
+        return true;
+    }
+    W32(resource, common + delta);
+    return true;
+}
+
+static bool NativeBurnoutReference(X86Context& ctx, uint32_t resource, bool acquire) {
+    static const bool enabled = ::burnout::NativeOption("BO2_NATIVE_STATE");
+    if (!enabled || SYM(D3D_InternalAddRef) != 0x2172A0 || SYM(D3D_InternalRelease) != 0x217380)
+        return false;
+    const bool direct = TryBurnoutReference(ctx, resource, acquire);
+    static const bool trace = [] {
+        const char* mode = std::getenv("BO2_MATERIAL_TRACE");
+        return mode && mode[0] == '1' && !mode[1];
+    }();
+    if (trace) {
+        static thread_local unsigned totals[2][2]{};
+        auto& n = totals[acquire][direct];
+        if (++n == 1 || n % 10000 == 0)
+            LOGR("GPU resource %s direct %d count %u", acquire ? "AddRef" : "Release", int(direct), n);
+    }
+    return direct;
+}
+
 // The device's own references: a count in bits 19 to 22 of the resource's first dword. A surface's first one
 // also holds its parent. The library's functions do it when the image has them, inlined ones are done here.
 void AddRef(X86Context& ctx, uint32_t res) {
     if (!res) return;
     if (HAS(D3D_InternalAddRef)) {
+        if (NativeBurnoutReference(ctx, res, true)) return;
         GUEST_CALL(D3D_InternalAddRef, ctx, {res});
         return;
     }
@@ -171,6 +258,7 @@ void AddRef(X86Context& ctx, uint32_t res) {
 void Release(X86Context& ctx, uint32_t res) {
     if (!res) return;
     if (HAS(D3D_InternalRelease)) {
+        if (NativeBurnoutReference(ctx, res, false)) return;
         GUEST_CALL(D3D_InternalRelease, ctx, {res});
         return;
     }
@@ -184,6 +272,43 @@ void Release(X86Context& ctx, uint32_t res) {
         if (uint32_t parent = R32(res + 0x14)) drop(parent);
     drop(res);
 }
+
+// Accessed under g_lock. Count packets by their starting method and track
+// payload dwords separately, including bulk writes handled without a loop.
+struct CommandAudit {
+    struct Batch {
+        uint64_t calls = 0, nonempty = 0, packets = 0, words = 0, invalid = 0;
+        uint64_t headers[2048]{}, payload[2048]{};
+        void Record(uint32_t method, uint32_t n) {
+            ++packets;
+            words += n;
+            ++headers[method >> 2];
+            payload[method >> 2] += n;
+        }
+        void Report(const char* name, unsigned frame) const {
+            LOGR("GPU audit frame %u %s calls %llu nonempty %llu packets %llu words %llu invalid %llu",
+                 frame, name, calls, nonempty, packets, words, invalid);
+            for (unsigned i = 0; i < 2048; ++i) {
+                if (headers[i]) LOGR("GPU method %s %04x packets %llu words %llu", name, i * 4, headers[i], payload[i]);
+            }
+        }
+    } walk, commands;
+    uint64_t mirrored = 0, repairs = 0, pending = 0;
+    uint64_t engine = 0, directInline = 0, endFallback = 0, xdk[4]{};
+    void Report(unsigned frame) const {
+        LOGR("GPU native state frame %u mirrored %llu repaired %llu pending %llu", frame, mirrored, repairs, pending);
+        walk.Report("Walk", frame);
+        commands.Report("RunCommands", frame);
+        LOGR("GPU geometry frame %u engine %llu directInline %llu endFallback %llu stream %llu indexed %llu up %llu indexedUp %llu",
+             frame, engine, directInline, endFallback, xdk[0], xdk[1], xdk[2], xdk[3]);
+    }
+};
+static CommandAudit* const g_command_audit = []() -> CommandAudit* {
+    const char* trace = std::getenv("BO2_MATERIAL_TRACE");
+    if (!trace || std::strcmp(trace, "1") != 0) return nullptr;
+    static CommandAudit counters;
+    return &counters;
+}();
 
 void Walk(uint32_t end);
 
@@ -233,11 +358,29 @@ uint32_t NewSurface(uint32_t w, uint32_t h, uint32_t fmt, uint32_t bpp) {
     return hdr;
 }
 
-void SyncDeferred() {
-    // deferred states live in the title's memory, the inline SetRenderState and SetTextureStageState write them
-    for (uint32_t i = gpu::kRsDeferredFirst; i < gpu::kRsComplexFirst; i++) g_state.rs[i] = R32(kRenderState + i * 4);
-    for (int s = 0; s < 4; s++)
-        for (uint32_t i = 0; i < gpu::kTssBumpEnvMat00; i++) g_state.tss[s][i] = R32(kTextureState + (s * kStageStates + i) * 4);
+// Only the instrumented European module calls MirrorBurnoutState.
+// Other modules, compatibility draws and unexpected commands keep full sync.
+bool g_native_defaults = false;
+bool g_mirror_active = false;
+void SyncDeferred(bool nativeMesh = false) {
+    if (nativeMesh && g_native_defaults && g_mirror_active && !g_command_audit) return;
+    // Bulk copies from an unrecognised game routine can still change either
+    // table. Import only differing spans and never replace the complex states.
+    auto sync = [](uint32_t* dst, uint32_t address, size_t count) {
+        const auto src = static_cast<const uint32_t*>(HostPtr(address));
+        const auto bytes = count * sizeof(uint32_t);
+        if (!std::memcmp(dst, src, bytes)) return;
+        if (g_command_audit && ++g_command_audit->repairs <= 16) {
+            for (size_t i = 0; i < count; ++i)
+                if (dst[i] != src[i])
+                    LOGR("GPU state repair %08x %08x -> %08x", address + unsigned(i * 4), dst[i], src[i]);
+        }
+        std::memcpy(dst, src, bytes);
+    };
+    constexpr auto first = gpu::kRsDeferredFirst;
+    sync(g_state.rs.data() + first, kRenderState + first * 4, gpu::kRsComplexFirst - first);
+    for (uint32_t stage = 0; stage < 4; ++stage)
+        sync(g_state.tss[stage].data(), kTextureState + stage * kStageStates * 4, gpu::kTssBumpEnvMat00);
 }
 
 float ZScale(const gpu::Surface& zs) {
@@ -273,9 +416,25 @@ void SetComplex(uint32_t rs, uint32_t v) {
     W32(kRenderState + rs * 4, v);
 }
 
+static void ApplyBurnoutDefaults(X86Context& ctx);
+
 // The library's default render and texture stage states; its pushes land in the scratch buffer
 void ApplyDefaultStates(X86Context& ctx) {
-    if (HAS(D3D_InitDefaultState)) GUEST_CALL(D3D_InitDefaultState, ctx, {});
+    if (HAS(D3D_InitDefaultState)) {
+        if (::burnout::NativeOption("BO2_NATIVE_STATE") &&
+            SYM(D3D_InitDefaultState) == 0x219CA0 && kDevicePtr == 0x2256B8 &&
+            kRenderState == 0x225420 && kTextureState == 0x225220 && kStageStates == 32 &&
+            SYM(D3DDevice_SetTransform) == 0x215640 &&
+            SYM(D3DDevice_SetRenderStateNotInline) == 0x2175A0 &&
+            SYM(D3DDevice_SetTextureStageStateNotInline) == 0x217FE0 &&
+            SYM(D3DDevice_SetTexture) == 0x216630 && R32(kDevicePtr) == kDevice) {
+            ApplyBurnoutDefaults(ctx);
+            g_native_defaults = true;
+            if (g_command_audit) LOGR("GPU defaults native");
+            return;
+        }
+        GUEST_CALL(D3D_InitDefaultState, ctx, {});
+    }
     else LOG_FIRST(1, "d3d: the image has no D3D_InitDefaultState, default states were not applied");
 }
 
@@ -393,6 +552,7 @@ HLE_STDCALL(Direct3D_CreateDevice, 6) {
     std::memset(HostPtr(kDevice), 0, XDK_CDevice_Size);
     W32(kDevicePtr, kDevice);
     ScratchPush();
+    g_native_defaults = g_mirror_active = false;
     g_state = gpu::State{};
     gpu::MarkAllSimple();
     gpu::g_simple_tracked = true;
@@ -659,6 +819,10 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
         }
     }
     Walk(Dev(kDevPush));  // reports asked for at the end of the frame
+    if (g_command_audit) {
+        const unsigned frame = g_presents.load(std::memory_order_relaxed);
+        if (frame == 1 || frame % 300 == 0) g_command_audit->Report(frame);
+    }
     if (g_backend) g_backend->Present(SurfaceOf(g_buffers[1]));
     app::Pace();
     // like the XDK, the surfaces stay put and their memory rotates: titles keep back buffer pointers and copy its data
@@ -733,8 +897,7 @@ HLE_FASTCALL(D3DDevice_SetRenderState_Simple, 0) {
     return 0;
 }
 
-HLE_STDCALL(D3DDevice_SetRenderStateNotInline, 2) {
-    uint32_t rs = a[0], v = a[1];
+static void ApplyRenderValue(uint32_t rs, uint32_t v) {
     if (rs < gpu::kRsDeferredFirst) {
         uint32_t method = R32(kSimpleEncode + rs * 4) & 0x1FFC;
         SetSimple(method, v);
@@ -742,6 +905,9 @@ HLE_STDCALL(D3DDevice_SetRenderStateNotInline, 2) {
     } else if (rs < gpu::kRsMax) {
         SetComplex(rs, v);
     }
+}
+HLE_STDCALL(D3DDevice_SetRenderStateNotInline, 2) {
+    ApplyRenderValue(a[0], a[1]);
     return 0;
 }
 
@@ -797,23 +963,27 @@ HLE_STDCALL(D3DDevice_SetTextureState_ColorKeyColor, 2) {
     g_state.tss[a[0] & 3][gpu::kTssColorKeyColor] = a[1];
     return 0;
 }
-HLE_STDCALL(D3DDevice_SetTextureStageStateNotInline, 3) {
-    uint32_t stage = a[0] & 3, type = a[1], v = a[2];
+static void ApplyStageValue(uint32_t stage, uint32_t type, uint32_t v) {
     if (type < gpu::kTssCount) {
         g_state.tss[stage][type] = v;
         W32(kTextureState + (stage * kStageStates + type) * 4, v);
     }
+}
+HLE_STDCALL(D3DDevice_SetTextureStageStateNotInline, 3) {
+    ApplyStageValue(a[0] & 3, a[1], a[2]);
     return 0;
 }
 
 // the XDK's transform types: view 0, projection 1, texture 2-5, world 6-9; the renderer keeps Direct3D 8's numbers
 // (view 2, projection 3, texture 16, world 256). The device copy is what GetTransform reads.
-HLE_STDCALL(D3DDevice_SetTransform, 2) {
-    uint32_t t = a[0];
-    if (t >= 10) return 0;
-    std::memcpy(HostPtr(kDevice + kDevTransforms + t * 64), HostPtr(a[1]), 64);
+static void ApplyTransformValue(uint32_t t, uint32_t matrix) {
+    if (t >= 10) return;
+    std::memcpy(HostPtr(kDevice + kDevTransforms + t * 64), HostPtr(matrix), 64);
     uint32_t pc = t < 2 ? t + 2 : t < 6 ? t + 14 : t + 250;
-    std::memcpy(g_state.transforms[pc].data(), HostPtr(a[1]), 64);
+    std::memcpy(g_state.transforms[pc].data(), HostPtr(matrix), 64);
+}
+HLE_STDCALL(D3DDevice_SetTransform, 2) {
+    ApplyTransformValue(a[0], a[1]);
     return 0;
 }
 
@@ -840,9 +1010,7 @@ HLE_WRAP(D3DDevice_LightEnable, 2) {
 
 // resources in use
 
-HLE_STDCALL(D3DDevice_SetTexture, 2) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
-    uint32_t stage = a[0] & 3, tex = a[1];
+static void BindTextureResource(X86Context& ctx, uint32_t stage, uint32_t tex) {
     uint32_t old = Dev(kDevTextures + stage * 4);
     // bound again: the AddRef and Release would cancel out
     bool same = tex == old;
@@ -851,8 +1019,218 @@ HLE_STDCALL(D3DDevice_SetTexture, 2) {
     if (!same) Release(ctx, old);
     g_state.textures[stage] = tex;
     W32(kDirtyFlags, R32(kDirtyFlags) | XDK_DirtyFlags_Texture);
+}
+HLE_STDCALL(D3DDevice_SetTexture, 2) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    BindTextureResource(ctx, a[0] & 3, a[1]);
     return 0;
 }
+
+namespace d3d {
+bool TryBurnoutViewport(uint32_t device, uint32_t cursor, uint32_t& flags);
+namespace {
+// 216D60 with zero offsets at CreateDevice. Reproduce the transform program
+// (2153F0), viewport vectors (217600) and depth range (218120) in the same
+// scratch buffer that the next draw consumes. Leave unexpected devices and
+// command-buffer rollover to the original routine before writing anything.
+static bool InitBurnoutViewport(X86Context& ctx, uint32_t device) {
+    const uint32_t cursor = R32(device);
+    uint32_t out = cursor;
+    const uint32_t shader = R32(device + 0x37C);
+    if (device != 0x2256C0 || shader != 0x2244C8 || !g_scratch_push ||
+        out < g_scratch_push || (out & 3)) return false;
+
+    const uint32_t flags = R32(device + 8);
+    const uint32_t mode = R32(shader + 4);
+    const bool transformed = (mode & 0x12) != 0;
+    // Without a program upload, 216D60 only needs the depth packet and
+    // either zero, one or two viewport vectors. Keep the reservation margin
+    // for 2153F0, which asks 21B350 for more than its emitted program size.
+    const uint32_t viewportBytes = !transformed ? 20u : (flags & 0x200) ? 0u : 40u;
+    const uint32_t required = (mode & 2) ? 320u : viewportBytes + 12u;
+    const uint64_t end = uint64_t(cursor) + required;
+    if (end > R32(device + 4) || end > uint64_t(g_scratch_push) + g_scratch_size) return false;
+
+    const auto load = [](uint32_t p) {
+        float value;
+        std::memcpy(&value, HostPtr(p), sizeof(value));
+        return double(value);
+    };
+    const auto store = [](uint32_t p, double value) {
+        const float single = float(value);
+        std::memcpy(HostPtr(p), &single, sizeof(single));
+    };
+    // Match the precision control of the game's x87 intermediate results.
+    const auto roundOp = [&](double v) { return (ctx.fcw & 0x300) ? v : double(float(v)); };
+    const auto viewportInt = [&](uint32_t offset) {
+        const auto v = int32_t(R32(device + offset));
+        return v < 0 ? roundOp(double(v) + load(0x295570)) : double(v);
+    };
+    const bool halfPixel = (flags & 0x8000) && R32(0x225680);
+    const bool wBuffer = R32(0x22565C) == 2;
+    const double bias = load(0x223360) + 0.0;
+    store(device + 0xAD8, bias);
+    store(device + 0xADC, bias);
+    const double sx = load(device + 0x544), sy = load(device + 0x548);
+    const double depth = load(device + 0x530);
+
+    if (mode & 2) {
+        const bool alternate = R32(0x225594) != 0;
+        const bool shortProgram = alternate && (flags & 2);
+        uint32_t code = !alternate ? 0x223278 : shortProgram ? 0x2231C8 : 0x223108;
+        uint32_t remaining = shortProgram ? 44 : 48;
+        W32(out, 0x41EA4); W32(out + 4, 0); W32(out + 8, 0x200B80);
+        W32(out + 12, R32(device + 0x544)); W32(out + 16, R32(device + 0x548));
+        W32(out + 20, R32(device + 0x530));
+        store(out + 24, wBuffer ? depth * load(device + 0x52C) : load(0x294160));
+        const double offset = bias - load(halfPixel ? 0x2943BC : 0x29439C);
+        store(out + 28, offset); store(out + 32, offset);
+        W32(out + 36, 0); W32(out + 40, 0);
+        W32(out + 44, 0x41E9C); W32(out + 48, 0);
+        out += 52;
+        while (remaining) {
+            const uint32_t count = std::min(remaining, 32u);
+            W32(out, (count << 18) | 0xB00);
+            std::memcpy(HostPtr(out + 4), HostPtr(code), count * 4);
+            code += count * 4;
+            out += 4 + count * 4;
+            remaining -= count;
+        }
+    }
+
+    if (!transformed || !(flags & 0x200)) {
+        double x = roundOp(roundOp(viewportInt(0xAC0) * sx) + bias);
+        double y = roundOp(roundOp(viewportInt(0xAC4) * sy) + bias);
+        if (halfPixel) {
+            x = roundOp(x - load(0x2943BC));
+            y = roundOp(y - load(0x2943BC));
+        }
+        W32(out, 0x100A20);
+        if (transformed) {
+            const float dx = float(roundOp(viewportInt(0xAC8) * sx) * load(0x2943BC));
+            const float dy = float(roundOp(viewportInt(0xACC) * sy) * load(0x2B0E4C));
+            store(out + 4, x + dx); store(out + 8, y - dy);
+            store(out + 12, load(device + 0xAD0) * depth);
+            W32(out + 16, 0); W32(out + 20, 0x100AF0);
+            store(out + 24, dx); store(out + 28, dy);
+            store(out + 32, roundOp(load(device + 0xAD4) - load(device + 0xAD0)) * depth);
+            W32(out + 36, 0);
+            out += 40;
+        } else {
+            store(out + 4, x); store(out + 8, y);
+            W32(out + 12, 0); W32(out + 16, 0);
+            out += 20;
+        }
+    }
+
+    const uint32_t range = device + (transformed ? 0x17E4 : 0x17DC);
+    if (!(R32(device + 0x17EC) & (transformed ? 2 : 1))) {
+        if (wBuffer) {
+            store(range, roundOp(load(device + 0x52C) * load(device + 0x524)) * depth);
+            W32(range + 4, R32(device + 0x530));
+        } else if (transformed) {
+            W32(range, 0); W32(range + 4, R32(device + 0x530));
+        } else {
+            store(range, load(device + 0xAD0) * depth);
+            store(range + 4, load(device + 0xAD4) * depth);
+        }
+    }
+    W32(out, 0x80394);
+    W32(out + 4, R32(range)); W32(out + 8, R32(range + 4));
+    // The ordinary CreateDevice pair is already represented by the host
+    // viewport constants and depth registers. Retain the exact command bytes
+    // for readers. TryBurnoutViewport consumes only an otherwise empty queue
+    // and checks the scaling, bias and host state before updating both cursors.
+    uint32_t appliedFlags = 0;
+    if (!transformed && out + 12 == cursor + 32 && R32(range) == 0 &&
+        R32(range + 4) == R32(device + 0x530) &&
+        TryBurnoutViewport(device, cursor, appliedFlags)) return true;
+    W32(device, out + 12);
+    return true;
+}
+// European 0x219CA0. CreateDevice holds g_lock. Use the same state writers
+// as the individual XDK hooks, in order, reading defaults from the image.
+static void ApplyBurnoutDefaults(X86Context& ctx) {
+    const uint32_t device = R32(0x2256B8);
+    for (uint32_t t = 0; t < 10; ++t) ApplyTransformValue(t, 0x223088);
+    for (uint32_t offset = 0; offset < 0x1B4; offset += 4) {
+        if (offset == 0x114 || offset == 0x118 || offset == 0x184) continue;
+        ApplyRenderValue(0x39 + offset / 4, R32(0x2234E0 + offset));
+    }
+    ApplyRenderValue(0x8F, R32(device + 0x1600) != 0);
+
+    const auto* defaults = static_cast<const uint8_t*>(HostPtr(0x2234BC));
+    for (uint32_t stage = 0; stage < 4; ++stage) {
+        for (uint32_t type = 0; type < 32; ++type)
+            ApplyStageValue(stage, type, defaults[type]);
+        ApplyStageValue(stage, 0x1C, stage);
+        BindTextureResource(ctx, stage, 0);
+    }
+    ApplyStageValue(0, 0x0C, 4);
+    ApplyStageValue(0, 0x10, 2);
+    if (!InitBurnoutViewport(ctx, device)) CallGuest(ctx, 0x216D60, {0, 0});
+}
+}  // namespace
+}  // namespace d3d
+
+// European engine material flush (0xED570). Dirty lists and desired
+// texture-stage values are interleaved by stage, but the XDK mirrors
+// are stage-major. Check all indices before changing either copy.
+namespace d3d {
+bool FlushBurnoutMaterials(X86Context& ctx) {
+    constexpr uint32_t renderCount = 0x5AD740, renderList = 0x5ADA00;
+    constexpr uint32_t renderValues = 0x5AD080, renderDirty = 0x5AD760;
+    constexpr uint32_t stageCounts = 0x5AD520, stageLists = 0x5ACE80;
+    constexpr uint32_t stageValues = 0x5AD320, stageDirty = 0x5AD540;
+    constexpr uint32_t requested = 0x5AD750, bound = 0x5A6598;
+
+    if (kRenderState != 0x225420 || kTextureState != 0x225220 || kStageStates != 32) return false;
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    const uint32_t changed = R32(renderCount);
+    if (changed > gpu::kRsMax) return false;
+    for (uint32_t i = 0; i < changed; ++i)
+        if (R32(renderList + i * 4) >= gpu::kRsMax) return false;
+    uint32_t counts[4];
+    for (uint32_t stage = 0; stage < 4; ++stage) {
+        counts[stage] = R32(stageCounts + stage * 4);
+        if (counts[stage] > kStageStates) return false;
+        for (uint32_t i = 0; i < counts[stage]; ++i)
+            if (R32(stageLists + stage * 4 + i * 16) >= kStageStates) return false;
+    }
+    // The guest reuses its saved ECX stack slot for the last dirty stage base.
+    uint32_t savedEcx = ctx.ecx;
+    for (uint32_t i = 0; i < changed; ++i) {
+        const auto rs = R32(renderList + i * 4);
+        const auto value = R32(renderValues + rs * 4);
+        if (value != R32(kRenderState + rs * 4)) ApplyRenderValue(rs, value);
+        W32(renderDirty + rs * 4, 0);
+    }
+    if (changed) W32(renderCount, 0);
+    for (uint32_t stage = 0; stage < 4; ++stage) {
+        for (uint32_t i = 0; i < counts[stage]; ++i) {
+            const auto type = R32(stageLists + stage * 4 + i * 16);
+            savedEcx = stage * kStageStates;
+            ctx.edx = savedEcx + type;
+            const auto offset = stage * 4 + type * 16;
+            const auto value = R32(stageValues + offset);
+            if (value != R32(kTextureState + (stage * kStageStates + type) * 4))
+                ApplyStageValue(stage, type, value);
+            W32(stageDirty + offset, 0);
+        }
+        if (counts[stage]) W32(stageCounts + stage * 4, 0);
+    }
+    for (uint32_t stage = 0; stage < 4; ++stage) {
+        const auto texture = R32(requested + stage * 4);
+        ctx.eax = texture;
+        if (texture == R32(bound + stage * 4)) continue;
+        W32(bound + stage * 4, texture);
+        BindTextureResource(ctx, stage, texture);
+        ctx.eax = 0;
+    }
+    ctx.ecx = savedEcx;
+    return true;
+}
+}  // namespace d3d
 
 // SetPalette(stage, palette): the colours a P8 texture of the stage looks up
 HLE_STDCALL(D3DDevice_SetPalette, 2) {
@@ -1219,6 +1597,7 @@ HLE_STDCALL(D3DDevice_SetPixelShaderConstant, 3) {
 
 HLE_STDCALL(D3DDevice_DrawVertices, 3) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (g_command_audit) ++g_command_audit->xdk[0];
     Walk(Dev(kDevPush));  // a visibility test begun since the last draw counts this one
     SyncDeferred();
     if (g_backend) g_backend->Draw(g_state, a[0], a[1], a[2], nullptr);
@@ -1227,6 +1606,7 @@ HLE_STDCALL(D3DDevice_DrawVertices, 3) {
 
 HLE_STDCALL(D3DDevice_DrawIndexedVertices, 3) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (g_command_audit) ++g_command_audit->xdk[1];
     Walk(Dev(kDevPush));
     SyncDeferred();
     const uint8_t* indices = a[2] ? static_cast<const uint8_t*>(HostPtr(a[2])) : nullptr;
@@ -1248,9 +1628,11 @@ uint32_t UpVertices(const void* src, uint32_t bytes) {
         std::memset(HostPtr(g_up_header), 0, 20);
         W32(g_up_header, 1);  // a vertex buffer, one reference
     }
-    bytes = std::min(bytes, kUpHalf);
+    // DrawUp has checked that this allocation fits entirely within one fenced half.
     uint32_t room = (bytes + 63) & ~63u;
-    uint32_t pos = g_up_pos + room > kUpRing ? 0 : g_up_pos;
+    uint32_t pos = g_up_pos;
+    if (pos < kUpHalf && pos + room > kUpHalf) pos = kUpHalf;
+    if (pos + room > kUpRing) pos = 0;
     uint32_t from = g_up_pos ? (g_up_pos - 1) / kUpHalf : 1, to = (pos + room - 1) / kUpHalf;
     if (to != from) {
         g_up_fence[from] = g_backend->Fence();
@@ -1262,11 +1644,15 @@ uint32_t UpVertices(const void* src, uint32_t bytes) {
     return g_up_header;
 }
 
-void DrawUp(uint32_t prim, uint32_t count, const void* vertices, uint32_t stride, const uint16_t* indices = nullptr) {
+void DrawUp(uint32_t prim, uint32_t count, const void* vertices, uint32_t stride, const uint16_t* indices = nullptr, bool nativeMesh = false) {
     if (!g_backend || !count || !stride) return;
-    SyncDeferred();
+    SyncDeferred(nativeMesh);
     // indexed: count is of indices, the ring takes the vertices up to the highest one
     uint32_t used = indices ? *std::max_element(indices, indices + count) + 1u : count;
+    if (!vertices || used > kUpHalf / stride) {
+        LOG_FIRST(8, "d3d: invalid vertex upload, %u vertices of stride %u", used, stride);
+        return;
+    }
     auto stream = g_state.streams[0];
     g_state.streams[0] = {UpVertices(vertices, used * stride), stride};
     g_backend->Draw(g_state, prim, 0, count, reinterpret_cast<const uint8_t*>(indices));
@@ -1339,6 +1725,20 @@ void EndPrimitive() {
     g_state.vs_handle = handle;
 }
 
+void CommitImmediateAttribute(float* a, bool last) {
+    // SetVertexDataColor can set a constant attribute outside Begin/End.
+    if (a == g_im_attr + 3 * 4) std::memcpy(g_state.current_diffuse.data(), a, 4 * sizeof(float));
+    if (!g_im_prim) return;
+    g_im_mask |= 1u << (a - g_im_attr) / 4;
+    if (a == g_im_attr && last) g_im_vertices.insert(g_im_vertices.end(), g_im_attr, g_im_attr + 64);
+}
+
+void SetPackedAttribute(uint32_t slot, uint32_t rgba) {
+    float* a = g_im_attr + slot * 4;
+    for (int c = 0; c < 4; ++c) a[c] = (rgba >> (c * 8) & 0xFF) / 255.0f;
+    CommitImmediateAttribute(a, true);
+}
+
 // a begin/end or vertex data method opens, feeds or draws the immediate primitive; false for any other method
 bool ApplyImmediate(uint32_t m, uint32_t v) {
     float f;
@@ -1361,8 +1761,8 @@ bool ApplyImmediate(uint32_t m, uint32_t v) {
         a[2] = 0;
         a[3] = 1;
     } else if (m >= 0x1940 && m < 0x1980) {  // 4 bytes
-        a += (m - 0x1940) / 4 * 4;
-        for (int c = 0; c < 4; c++) a[c] = (v >> c * 8 & 0xFF) / 255.0f;
+        SetPackedAttribute((m - 0x1940) / 4, v);
+        return true;
     } else if (m >= 0x1A00 && m < 0x1B00) {  // 4 floats
         a += (m - 0x1A00) / 16 * 4;
         last = ((m - 0x1A00) / 4 & 3) == 3;
@@ -1377,11 +1777,7 @@ bool ApplyImmediate(uint32_t m, uint32_t v) {
     } else {
         return false;
     }
-    // SetVertexDataColor can set a constant attribute outside Begin/End.
-    if (a == g_im_attr + 3 * 4) std::memcpy(g_state.current_diffuse.data(), a, 4 * sizeof(float));
-    if (!g_im_prim) return true;
-    g_im_mask |= 1u << (a - g_im_attr) / 4;
-    if (a == g_im_attr && last) g_im_vertices.insert(g_im_vertices.end(), g_im_attr, g_im_attr + 64);
+    CommitImmediateAttribute(a, last);
     return true;
 }
 
@@ -1412,15 +1808,44 @@ bool ApplyConstant(uint32_t m, uint32_t v) {
     return true;
 }
 
+// A complete packet of shader constants only advances the linear register
+// cursor. Store it directly, even when it continues a split float4. Keep
+// mixed packets, invalid register ranges and wraparound on the scalar path.
+bool StoreConstantPacket(uint32_t head, uint32_t method, uint32_t words, uint32_t src) {
+    if (method < kConstantData || method >= kConstantDataEnd ||
+        (!(head & 0x40000000) && words > (kConstantDataEnd - method) / 4) ||
+        g_constant_register >= kConstantRegisters) return false;
+    static_assert(sizeof(g_state.vsc) == kConstantRegisters * 16);
+    const uint32_t first = g_constant_register * 4 + g_constant_component;
+    if (words > kConstantRegisters * 4 - first) return false;
+    auto* data = reinterpret_cast<uint8_t*>(&g_state.vsc);
+    std::memcpy(data + first * 4, HostPtr(src), words * 4);
+    g_constant_register = (first + words) / 4;
+    g_constant_component = (first + words) % 4;
+    return true;
+}
+
 // reads the commands pushed since the last call: vertex data between a begin and an end is drawn, visibility tests
 // are run, constants are stored, the rest is skipped
 void Walk(uint32_t end) {
+    if (g_command_audit) {
+        ++g_command_audit->walk.calls;
+        if (g_walk && end > g_walk) ++g_command_audit->walk.nonempty;
+    }
     if (!g_walk || end < g_walk || end > g_scratch_push + g_scratch_size) return;
     for (uint32_t p = g_walk; p + 4 <= end;) {
         // count in bits 18 to 28, bit 30 keeps the method for every value
         uint32_t head = R32(p), method = head & 0x1FFC, n = (head >> 18) & 0x7FF;
         p += 4;
-        if ((head & 0xA0030003) || n * 4 > end - p) break;  // anything but a method header
+        if ((head & 0xA0030003) || n * 4 > end - p) {
+            if (g_command_audit) ++g_command_audit->walk.invalid;
+            break;
+        }
+        if (g_command_audit) g_command_audit->walk.Record(method, n);
+        if (StoreConstantPacket(head, method, n, p)) {
+            p += n * 4;
+            continue;
+        }
         for (uint32_t i = 0; i < n; i++, p += 4) {
             uint32_t m = head & 0x40000000 ? method : method + i * 4;
             uint32_t v = R32(p);
@@ -1435,6 +1860,7 @@ void Walk(uint32_t end) {
 
 HLE_STDCALL(D3DDevice_DrawVerticesUP, 4) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (g_command_audit) ++g_command_audit->xdk[2];
     Walk(Dev(kDevPush));
     DrawUp(a[0], a[1], HostPtr(a[2]), a[3]);
     return 0;
@@ -1442,9 +1868,180 @@ HLE_STDCALL(D3DDevice_DrawVerticesUP, 4) {
 // (prim, index count, 16 bit indices, vertices, stride)
 HLE_STDCALL(D3DDevice_DrawIndexedVerticesUP, 5) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (g_command_audit) ++g_command_audit->xdk[3];
     Walk(Dev(kDevPush));
     DrawUp(a[0], a[1], HostPtr(a[3]), a[4], static_cast<const uint16_t*>(HostPtr(a[2])));
     return 0;
+}
+
+namespace d3d {
+// The three state setters below replace the European XDK entry points
+// only when the guest queue has no outstanding writes. Keep the visible
+// cursor so callers that check remaining command space behave as before.
+static bool BurnoutQueueReady(uint32_t cursor, uint32_t bytes) {
+    return !g_push_begin && g_walk && cursor == g_walk && cursor == Dev(kDevPush) &&
+           R32(kDevicePtr) == kDevice && cursor >= g_scratch_push && g_scratch_size >= bytes &&
+           cursor - g_scratch_push <= g_scratch_size - bytes;
+}
+
+bool TryBurnoutScissor(uint32_t count, uint32_t exclusive, uint32_t rect) {
+    if (count > 1 || exclusive || (count && !rect)) return false;
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    uint32_t cursor = Dev(kDevPush);
+    if (!BurnoutQueueReady(cursor, 36)) return false;
+    if (cursor >= Dev(kDevThreshold) && !(cursor = ScratchPush())) return false;
+    // Preserve the game's rectangle for its own state queries. Applying this
+    // window as an additional host scissor clips the white menu text pass
+    // to the selected row. Leave the existing host viewport/scissor intact.
+    if (count) {
+        for (unsigned i = 0; i < 4; ++i)
+            SetDev(0x1754 + i * 4, R32(rect + i * 4));
+    }
+    SetDev(0x17D4, count);
+    SetDev(0x17D8, exclusive);
+    g_walk = cursor + 36;
+    SetDev(kDevPush, g_walk);
+    return true;
+}
+
+bool TryBurnoutBufferLock(uint32_t resource, uint32_t flags, uint32_t& data) {
+    if (!resource) return false;
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (!(flags & 0x10)) {
+        uint32_t cursor = Dev(kDevPush);
+        if (!BurnoutQueueReady(cursor, 8)) return false;
+        if (cursor >= Dev(kDevThreshold) && !(cursor = ScratchPush())) return false;
+        // The host rebuilds vertex inputs from the resource. Invalidate
+        // tracked content in place of NV097_BREAK_VERTEX_BUFFER_CACHE.
+        g_walk = cursor + 8;
+        SetDev(kDevPush, g_walk);
+    }
+    if (!(flags & 0xA0) && g_backend) g_backend->WaitResource(resource);
+    if (!(flags & 0xA0) || !(flags & 0x10)) gpu::MarkDirty(resource);
+    data = R32(resource + 4) | 0x80000000u;
+    return true;
+}
+
+// The untransformed viewport variant emits offset and depth bounds.
+// Restrict the shortcut to default scaling and a matching host viewport.
+// Programmable offsets and custom depth planes keep their original code.
+bool TryBurnoutViewport(uint32_t device, uint32_t cursor, uint32_t& flags) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (device != kDevice || !BurnoutQueueReady(cursor, 32) || cursor >= Dev(kDevThreshold)) return false;
+    const auto& v = g_state.viewport;
+    flags = Dev(8);
+    // SetScreenSpaceOffset at 0x216D60 adds the Xbox raster bias before
+    // storing either axis. D3D12 expects the unbiased offset. Init calls
+    // this with two zeroes, while the initial device offset may still be 0.
+    const auto offsetMatches = [](float stored, float host) {
+        return stored == host || (host == 0.0f && stored == GF(0x223360));
+    };
+    if ((R32(Dev(0x37C) + 4) & 0x12) || ((flags & 0x8000) && R32(0x225680)) ||
+        (Dev(0x17EC) & 1) || R32(0x22565C) == 2 || GF(device + kDevSuperX) != 1.0f ||
+        GF(device + kDevSuperY) != 1.0f || v.x != Dev(0xAC0) || v.y != Dev(0xAC4) ||
+        v.min_z != 0.0f || v.max_z != 1.0f || GF(device + 0xAD0) != 0.0f ||
+        GF(device + 0xAD4) != 1.0f || !offsetMatches(GF(device + 0xAD8), g_state.ss_offset_x) ||
+        !offsetMatches(GF(device + 0xADC), g_state.ss_offset_y)) return false;
+    // Offset is already baked into the shader constants by SetViewport.
+    const uint32_t farPlane = Dev(0x530);
+    SetDev(0x17DC, 0);
+    SetDev(0x17E0, farPlane);
+    SetSimple(0x394, 0);
+    SetSimple(0x398, farPlane);
+    g_walk = cursor + 32;
+    SetDev(kDevPush, g_walk);
+    return true;
+}
+
+// The European title brackets the occlusion quad with two two-word methods.
+// Keep pending command queues on the original path.
+uint32_t TryBurnoutVisibility(bool begin, uint32_t index, uint32_t& page, uint32_t& serial) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (g_push_begin || !g_walk || R32(kDevicePtr) != kDevice) return 0;
+    uint32_t cursor = Dev(kDevPush);
+    if (cursor != g_walk || cursor < g_scratch_push || g_scratch_size < 12 ||
+        cursor - g_scratch_push > g_scratch_size - 12) return 0;
+    if (!begin) {
+        // Only handle the first page of 256 cached, 16-byte visibility reports.
+        if (index >= 256) return 0;
+        page = Dev(0x3bc);
+        if (!page) {
+            // Same physical address range and ownership as the game's allocator.
+            page = mem::AllocContiguous(4096, 0, 0xffffff, 0);
+            if (!page) return 0;
+            SetDev(0x3bc, page);
+        }
+    }
+    if (cursor >= Dev(kDevThreshold) && !(cursor = ScratchPush())) return 0;
+    if (begin) {
+        ApplyVisibilityMethod(gpu::kMClearReport, 1);
+        SetSimple(gpu::kMCountEnable, 1);
+    } else {
+        const uint32_t report = page + index * 16;
+        if (!(Dev(8) & 4)) W32(report + 12, 0xffffffffu);
+        serial = Dev(0x2c);
+        W32(report, serial);
+        SetSimple(gpu::kMCountEnable, 0);
+        if (g_backend) g_backend->GetReport(mem::VirtualFromPhysical(report & 0x00ffffffu));
+    }
+    g_walk = cursor + 12;
+    SetDev(kDevPush, g_walk);
+    return g_walk;
+}
+
+// Reserve guest-visible space without writing or decoding a colour packet.
+uint32_t TryBurnoutVertexColor(uint32_t slot, uint32_t rgba) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (slot >= 16 || g_push_begin || !g_walk || R32(kDevicePtr) != kDevice) return 0;
+    uint32_t cursor = Dev(kDevPush);
+    if (cursor != g_walk || cursor < g_scratch_push || g_scratch_size < 8 ||
+        cursor - g_scratch_push > g_scratch_size - 8) return 0;
+    // Match D3DDevice_MakeSpace on the empty queue, including its cursor reset.
+    if (cursor >= Dev(kDevThreshold)) {
+        cursor = ScratchPush();
+        if (!cursor) return 0;
+    }
+    SetPackedAttribute(slot, rgba);
+    g_walk = cursor + 8;
+    SetDev(kDevPush, g_walk);
+    return g_walk;
+}
+}  // namespace d3d
+
+// Direct engine submissions share resource ordering with visibility queries.
+// Vertex data may live in the current streams or be supplied by the caller.
+void d3d::MirrorBurnoutState(uint32_t address, uint32_t value) {
+    if ((address & 3) || kRenderState != 0x225420 || kTextureState != 0x225220) return;
+    const auto rs = (address - kRenderState) / 4;
+    const auto slot = (address - kTextureState) / 4;
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (rs >= gpu::kRsDeferredFirst && rs < gpu::kRsComplexFirst)
+        g_state.rs[rs] = value;
+    else if (slot < 4 * kStageStates && slot % kStageStates < gpu::kTssBumpEnvMat00)
+        g_state.tss[slot / kStageStates][slot % kStageStates] = value;
+    else return;
+    g_mirror_active = true;
+    if (g_command_audit) ++g_command_audit->mirrored;
+}
+
+void d3d::SubmitBurnoutMesh(uint32_t topology, uint32_t first, uint32_t count,
+                            uint32_t indices, uint32_t vertices, uint32_t stride) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (g_command_audit) ++g_command_audit->engine;
+    const auto cursor = Dev(kDevPush);
+    const bool ready = cursor == g_walk && !g_push_begin;
+    if (!ready) {
+        if (g_command_audit) ++g_command_audit->pending;
+        Walk(cursor);
+    }
+    auto* elements = indices ? static_cast<const uint16_t*>(HostPtr(indices)) : nullptr;
+    if (vertices || stride) {
+        DrawUp(topology, count, HostPtr(vertices), stride, elements, ready);
+        return;
+    }
+    SyncDeferred(ready);
+    if (g_backend)
+        g_backend->Draw(g_state, topology, first, count, reinterpret_cast<const uint8_t*>(elements));
 }
 
 // BeginPush(dwords) hands out room for raw hardware commands, EndPush(end) runs what the title wrote there:
@@ -1465,6 +2062,10 @@ static void DrawInline(uint32_t prim, const std::vector<uint32_t>& vertices) {
 }
 
 static void RunCommands(uint32_t begin, uint32_t end) {
+    if (g_command_audit) {
+        ++g_command_audit->commands.calls;
+        if (begin && end > begin) ++g_command_audit->commands.nonempty;
+    }
     constexpr uint32_t kBeginEnd = 0x17FC, kInlineArray = 0x1818;
     // vertex array offsets and formats, then index elements and draw arrays up to the inline array
     constexpr uint32_t kArrayOffsets = 0x1720, kArrayFormatsEnd = 0x17A0, kArrayDraws = 0x1800;
@@ -1475,8 +2076,34 @@ static void RunCommands(uint32_t begin, uint32_t end) {
         uint32_t head = R32(p), method = head & 0x1FFC, n = (head >> 18) & 0x7FF;
         p += 4;
         if ((head & 0xA0030003) || n * 4 > end - p) {  // anything but a method header
+            if (g_command_audit) ++g_command_audit->commands.invalid;
             LOG_FIRST(8, "d3d: pushed commands stop at %08X, %u bytes before the end", head, end - p);
             break;
+        }
+        if (g_command_audit) g_command_audit->commands.Record(method, n);
+        if (StoreConstantPacket(head, method, n, p)) {
+            p += n * 4;
+            continue;
+        }
+        // Consecutive inline vertices are a single contiguous buffer. A packet
+        // immediately followed by END can use the push memory until DrawUp
+        // copies it to the fenced upload ring. Leave END to the usual handler.
+        if (prim && method == kInlineArray && (head & 0x40000000) && n) {
+            const uint32_t next = p + n * 4;
+            if (vertices.empty() && end - next >= 8 &&
+                (R32(next) & ~0x40000000u) == ((1u << 18) | kBeginEnd) && !R32(next + 4)) {
+                const uint32_t stride = VertexBytes();
+                if (stride && (n * 4) % stride == 0) {
+                    DrawUp(prim, n * 4 / stride, HostPtr(p), stride);
+                    p = next;
+                    continue;
+                }
+            }
+            const auto offset = vertices.size();
+            vertices.resize(offset + n);
+            std::memcpy(vertices.data() + offset, HostPtr(p), n * 4);
+            p = next;
+            continue;
         }
         for (uint32_t i = 0; i < n; i++, p += 4) {
             uint32_t m = head & 0x40000000 ? method : method + i * 4, v = R32(p);
@@ -1497,12 +2124,47 @@ static void RunCommands(uint32_t begin, uint32_t end) {
     }
 }
 
+// European callers 0xFA3D8 and 0xFBEF3 each submit exactly one array.
+// Validate the whole record before drawing. There are no state writes or
+// reports between these vertices, so the mesh can bypass RunCommands.
+static bool SubmitBurnoutInline(uint32_t caller, uint32_t first, uint32_t end) {
+    if (caller != 0xFA3DD && caller != 0xFBEF8) return false;
+    static const bool enabled = ::burnout::NativeOption("BO2_ENGINE_MESH");
+    const uint32_t bytes = end - first;
+    if (!enabled || bytes < 24 || bytes > 20 + 2047 * 4 || g_im_prim) return false;
+    const uint32_t dataBytes = bytes - 20;
+    const uint32_t topology = R32(first + 4);
+    if (!topology || R32(first) != 0x417FC || R32(end - 8) != 0x417FC || R32(end - 4) ||
+        R32(first + 8) != (0x40001818u | ((dataBytes / 4) << 18))) return false;
+    if (caller == 0xFA3DD && (topology != 8 || dataBytes != 96)) return false;
+    const uint32_t stride = VertexBytes();
+    if (!stride || dataBytes % stride) return false;
+
+    // Mirror the empty immediate-mode state left by a complete BEGIN/END.
+    g_im_mask = 0;
+    g_im_vertices.clear();
+    DrawUp(topology, dataBytes / stride, HostPtr(first + 12), stride);
+    static const bool trace = std::getenv("BO2_MATERIAL_TRACE") != nullptr;
+    if (trace) {
+        static unsigned counts[2] = {};
+        unsigned& count = counts[caller == 0xFBEF8];
+        if (++count == 1 || count % 10000 == 0)
+            LOGR("Inline mesh %x count %u", caller, count);
+    }
+    return true;
+}
+
 HLE_STDCALL(D3DDevice_EndPush, 1) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     if (g_push_begin && g_push_begin == g_scratch_push && a[0] >= g_push_begin &&
-        a[0] - g_push_begin <= g_scratch_size && !(a[0] & 3))
-        RunCommands(g_push_begin, a[0]);
-    else
+        a[0] - g_push_begin <= g_scratch_size && !(a[0] & 3)) {
+        if (!SubmitBurnoutInline(R32(ctx.esp), g_push_begin, a[0])) {
+            if (g_command_audit) ++g_command_audit->endFallback;
+            RunCommands(g_push_begin, a[0]);
+        } else if (g_command_audit) {
+            ++g_command_audit->directInline;
+        }
+    } else
         LOG_FIRST(4, "d3d: invalid EndPush range %08X..%08X", g_push_begin, a[0]);
     g_push_begin = 0;
     ScratchPush();

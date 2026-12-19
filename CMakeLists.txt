@@ -40,3 +40,32 @@ add_xbe_image(Burnout2 default.xbe game.toml ${GAME_PARTITIONS} game)
 
 
 set_property(TARGET Burnout2_code APPEND PROPERTY LINK_DEPENDS "$<TARGET_FILE:Burnout2>")
+
+option(BO2_NATIVE_RENDERER "Build the European native renderer and matching game module" ON)
+if(BO2_NATIVE_RENDERER)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    include(scripts/native-shaders.cmake)
+    target_compile_definitions(Burnout2 PRIVATE BO2_NATIVE_RENDERER=1)
+    set(native_dir "${CMAKE_CURRENT_BINARY_DIR}/native-game")
+    set(generated_dir "${CMAKE_CURRENT_SOURCE_DIR}/generated/game")
+    get_target_property(game_sources Burnout2_code SOURCES)
+    foreach(part IN ITEMS 16 22 23 54 55)
+        set(file "x86_recomp.${part}.cpp")
+        list(APPEND originals "${generated_dir}/${file}")
+        list(APPEND transformed "${native_dir}/${file}")
+        list(REMOVE_ITEM game_sources "${generated_dir}/${file}")
+    endforeach()
+    file(SHA1 "${CMAKE_CURRENT_SOURCE_DIR}/assets/default.xbe" native_xbe)
+    if(NOT native_xbe STREQUAL "4ef65eb6f21552fe442417ce0708873f292bb0fd")
+        message(FATAL_ERROR "The native geometry paths require Burnout 2 Europe")
+    endif()
+    set(plan "${native_dir}/bo2_geometry.inc")
+    add_custom_command(OUTPUT ${transformed} "${plan}"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/prepare-indexed.py" --output "${native_dir}"
+        DEPENDS recompile_Burnout2 ${originals} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/prepare-indexed.py"
+        VERBATIM)
+    add_custom_target(bo2_geometry DEPENDS "${plan}")
+    add_dependencies(Burnout2 bo2_geometry)
+    target_include_directories(Burnout2 PRIVATE "${native_dir}")
+    set_property(TARGET Burnout2_code PROPERTY SOURCES ${game_sources} ${transformed})
+endif()

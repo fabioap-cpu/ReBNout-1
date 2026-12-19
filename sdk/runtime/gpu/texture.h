@@ -50,7 +50,10 @@ bool CopySurfaceMemory(const Surface& src, const Surface& dst, uint32_t count, u
 
 // the title locked a resource, the next bind re-uploads it
 void MarkDirty(uint32_t resource);
+uint64_t TextureWriteGeneration();
 uint64_t DirtyEpoch(uint32_t data_va);
+// Most recent write overlapping [data_va, data_va + bytes), across both physical aliases.
+uint64_t DirtyEpoch(uint32_t data_va, uint32_t bytes);
 
 // vertex declarations and pixel shader constant routing, both follow the XDK's definitions
 void ParseDeclaration(VertexShader& vs);

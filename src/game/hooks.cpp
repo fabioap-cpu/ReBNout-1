@@ -1,9 +1,11 @@
+#include "gpu/burnout/NativeOptions.h"
 #include "app/app.h"
 #include "core/input.h"
 #include "cpu/x86_ops.h"
 #include "kernel/memory.h"
 #include "xdk/hle.h"
 #include <atomic>
+#include <cstddef>
 #include <cstring>
 #include <algorithm>
 #include <cstdio>
@@ -437,4 +439,314 @@ X86_FUNC(sub_00047AE0) {
     if (pauseOwner) PauseLabels(base,list);
     BindPause(ctx,base,self,pauseOwner ? pauseList : self+4);
     ctx.esp+=8;
+}
+
+// European build. The engine submits pending materials before each mesh.
+// Keep that ordering and the outgoing volatile registers of the guest ABI.
+#include "xdk/d3d8.h"
+#include <cstdlib>
+X86_EXTERN_FUNC(__imp__sub_000ED570);
+namespace d3d {
+bool FlushBurnoutMaterials(X86Context& ctx);
+}
+namespace {
+bool NativeBurnoutState();
+enum class MeshSource { Indexed, IndexedMemory, Stream, Memory };
+template<MeshSource source>
+void SubmitMesh(X86Context& ctx, uint8_t* base, uint32_t resume,
+                void (*original)(X86Context&, uint8_t*)) {
+    static const bool enabled = ::burnout::NativeOption("BO2_ENGINE_MESH");
+    if (!enabled) return original(ctx, base);
+    static const bool trace = std::getenv("BO2_MATERIAL_TRACE") != nullptr;
+    if (trace) {
+        static thread_local unsigned calls = 0;
+        if (++calls == 1 || calls % 10000 == 0)
+            LOGR("Engine mesh %x count %u", resume, calls);
+    }
+    const bool native = NativeBurnoutState() && d3d::FlushBurnoutMaterials(ctx);
+    if (trace) {
+        static thread_local unsigned totals[2]{};
+        auto& n = totals[native];
+        if (++n == 1 || n % 100000 == 0)
+            LOGR("GPU material %x direct %d count %u", resume, int(native), n);
+    }
+    if (!native) {
+        X86_PUSH32(resume);
+        __imp__sub_000ED570(ctx, base);
+    }
+    const uint32_t topology = X86_MEM32(ctx.esp + 4);
+    const uint32_t arg2 = X86_MEM32(ctx.esp + 8);
+    const uint32_t arg3 = X86_MEM32(ctx.esp + 12);
+    constexpr bool indexed = source == MeshSource::Indexed || source == MeshSource::IndexedMemory;
+    constexpr bool memory = source == MeshSource::Memory || source == MeshSource::IndexedMemory;
+    const uint32_t first = source == MeshSource::Stream ? arg2 : 0;
+    const uint32_t count = source == MeshSource::Stream ? arg3 : arg2;
+    const uint32_t vertices = !memory ? 0 : indexed ? X86_MEM32(ctx.esp + 16) : arg3;
+    const uint32_t stride = memory ? X86_MEM32(ctx.esp + (indexed ? 20 : 16)) : 0;
+    ctx.ecx = memory ? (indexed ? topology : arg3) : arg2;
+    ctx.edx = memory ? (indexed ? arg3 : arg2) : topology;
+    if (memory && (!vertices || !stride)) {
+        kernel::Return(ctx, 0, 0);
+        return;
+    }
+    d3d::SubmitBurnoutMesh(topology, first, count, indexed ? arg3 : 0, vertices, stride);
+
+
+    kernel::Return(ctx, 0, 0);
+}
+}
+#define BO2_MESH(fn, kind, resume) \
+    X86_EXTERN_FUNC(__imp__##fn); \
+    X86_FUNC(fn) { SubmitMesh<MeshSource::kind>(ctx, base, resume, __imp__##fn); }
+BO2_MESH(sub_000EE140, Indexed,       0xEE145)
+BO2_MESH(sub_000EE160, IndexedMemory, 0xEE165)
+BO2_MESH(sub_000EE190, Stream,        0xEE195)
+BO2_MESH(sub_000EE1B0, Memory,        0xEE1B5)
+#undef BO2_MESH
+
+// European SetVertexDataColor. The title expects a stdcall return, the next
+// push cursor in EAX, alpha/green in ECX, and the converted colour in EDX.
+namespace d3d {
+uint32_t TryBurnoutVertexColor(uint32_t slot, uint32_t rgba);
+}
+X86_EXTERN_FUNC(__imp__sub_002199F0);
+X86_FUNC(sub_002199F0) {
+    static const bool enabled = ::burnout::NativeOption("BO2_NATIVE_COLOR");
+    if (!enabled) return __imp__sub_002199F0(ctx, base);
+    const uint32_t slot = X86_MEM32(ctx.esp + 4);
+    const uint32_t argb = X86_MEM32(ctx.esp + 8);
+    const uint32_t ag = argb & 0xFF00FF00u;
+    const uint32_t rgba = ag | ((argb & 0xFF) << 16) | ((argb >> 16) & 0xFF);
+    const uint32_t cursor = d3d::TryBurnoutVertexColor(slot, rgba);
+    static const bool trace = std::getenv("BO2_MATERIAL_TRACE") != nullptr;
+    if (trace) {
+        static thread_local unsigned direct = 0, queued = 0;
+        if (cursor) ++direct;
+        else ++queued;
+        if (direct + queued == 1 || (direct + queued) % 10000 == 0)
+            LOGR("Vertex color direct %u queued %u", direct, queued);
+    }
+    if (!cursor) return __imp__sub_002199F0(ctx, base);
+    ctx.ecx = ag;
+    ctx.edx = rgba;
+    kernel::Return(ctx, cursor, 2);
+}
+
+namespace d3d {
+uint32_t TryBurnoutVisibility(bool begin, uint32_t index, uint32_t& page, uint32_t& serial);
+}
+namespace {
+bool DirectVisibility(bool begin, X86Context& ctx, uint8_t* base) {
+    static const bool enabled = ::burnout::NativeOption("BO2_NATIVE_VISIBILITY");
+    if (!enabled) return false;
+    uint32_t page = 0, serial = 0;
+    const auto cursor = d3d::TryBurnoutVisibility(begin, begin ? 0 : X86_MEM32(ctx.esp + 4), page, serial);
+    static const bool trace = std::getenv("BO2_MATERIAL_TRACE") != nullptr;
+    if (trace) {
+        static thread_local unsigned direct[2]{}, queued[2]{};
+        ++(cursor ? direct : queued)[begin];
+        unsigned count = direct[begin]+queued[begin];
+        if (count < 3 || !(count % 500))
+            LOGR("Visibility begin %d direct %u queued %u", int(begin), direct[begin], queued[begin]);
+    }
+    if (!cursor) return false;
+    ctx.ecx = begin ? 1 : serial;
+    if (!begin) ctx.edx = page;
+    kernel::Return(ctx, begin ? cursor : 0, begin ? 0 : 1);
+    return true;
+}
+}
+X86_EXTERN_FUNC(__imp__sub_002168A0);
+X86_EXTERN_FUNC(__imp__sub_00216940);
+X86_FUNC(sub_002168A0) {
+    if (!DirectVisibility(true, ctx, base)) __imp__sub_002168A0(ctx, base);
+}
+X86_FUNC(sub_00216940) {
+    if (!DirectVisibility(false, ctx, base)) __imp__sub_00216940(ctx, base);
+}
+
+namespace d3d {
+bool TryBurnoutScissor(uint32_t, uint32_t, uint32_t);
+bool TryBurnoutBufferLock(uint32_t, uint32_t, uint32_t&);
+bool TryBurnoutViewport(uint32_t, uint32_t, uint32_t&);
+}
+namespace {
+bool NativeBurnoutState() {
+    static const bool enabled = ::burnout::NativeOption("BO2_NATIVE_STATE");
+    return enabled;
+}
+void TraceBurnoutState(const char* label, bool direct) {
+    static const bool trace = std::getenv("BO2_MATERIAL_TRACE") != nullptr;
+    if (trace) {
+        static thread_local unsigned hits[3][2]{};
+        auto& n = hits[label[0] == 's' ? 0 : label[0] == 'b' ? 1 : 2][direct];
+        if (++n == 1 || !(n % 1000)) LOGR("GPU state %s direct %d count %u", label, int(direct), n);
+    }
+}
+}
+// Material updates outside the four mesh wrappers, including inline draws.
+X86_FUNC(sub_000ED570) {
+    if (!NativeBurnoutState()) return __imp__sub_000ED570(ctx, base);
+    const bool direct = d3d::FlushBurnoutMaterials(ctx);
+    static const bool trace = std::getenv("BO2_MATERIAL_TRACE") != nullptr;
+    if (trace) {
+        static thread_local unsigned hits[2]{};
+        if (++hits[direct] == 1) LOGR("GPU standalone material direct %d", int(direct));
+    }
+    if (!direct) return __imp__sub_000ED570(ctx, base);
+    ctx.esp += 4;
+}
+X86_EXTERN_FUNC(__imp__sub_00216A60);
+X86_FUNC(sub_00216A60) {
+    if (!NativeBurnoutState()) return __imp__sub_00216A60(ctx, base);
+    const auto count = X86_MEM32(ctx.esp + 4);
+    const auto exclusive = X86_MEM32(ctx.esp + 8);
+    bool ok = d3d::TryBurnoutScissor(count, exclusive, X86_MEM32(ctx.esp + 12));
+    TraceBurnoutState("scissor", ok);
+    if (!ok) return __imp__sub_00216A60(ctx, base);
+    ctx.ecx = count;
+    ctx.edx = exclusive;
+    kernel::Return(ctx, count * 16, 3);
+}
+X86_EXTERN_FUNC(__imp__sub_0021BE00);
+X86_FUNC(sub_0021BE00) {
+    if (!NativeBurnoutState()) return __imp__sub_0021BE00(ctx, base);
+    uint32_t data = 0;
+    bool ok = d3d::TryBurnoutBufferLock(X86_MEM32(ctx.esp + 4), X86_MEM32(ctx.esp + 8), data);
+    TraceBurnoutState("buffer", ok);
+    if (!ok) return __imp__sub_0021BE00(ctx, base);
+    kernel::Return(ctx, data, 2);
+}
+X86_EXTERN_FUNC(__imp__sub_00218120);
+X86_FUNC(sub_00218120) {
+    if (!NativeBurnoutState()) return __imp__sub_00218120(ctx, base);
+    uint32_t flags = 0;
+    bool ok = d3d::TryBurnoutViewport(ctx.ecx, ctx.edx, flags);
+    TraceBurnoutState("viewport", ok);
+    if (!ok) return __imp__sub_00218120(ctx, base);
+    const uint32_t end = ctx.edx + 32;
+    ctx.edx = X86_MEM32(ctx.ecx + 0xAC4);  // Y loaded by the FFP path at 0x218227
+    ctx.ecx = flags;
+    kernel::Return(ctx, end, 0);
+}
+
+// European public resource references and texture-level surface views.
+X86_EXTERN_FUNC(sub_00128BBF);
+namespace {
+constexpr uint32_t kPublicRefMask = 0xFFFF;
+constexpr uint32_t kResourceTypeMask = 0x70000;
+constexpr uint32_t kSurfaceType = 0x50000;
+constexpr uint32_t kSurfaceViewFlags = 0x01000000;
+constexpr uint32_t kSurfaceAddressMask = 0x0FFFFFFF;
+
+// A view owns this header. Its parent owns the texels.
+struct SurfaceViewHeader {
+    uint32_t common, data, lock, format, size, parent;
+};
+static_assert(sizeof(SurfaceViewHeader) == 24);
+
+struct SurfaceViewArgs {
+    uint32_t format, size, parent, address;
+};
+
+void InitializeSurfaceView(uint8_t* base, uint32_t view, const SurfaceViewArgs& args) {
+    const SurfaceViewHeader header{
+        kSurfaceViewFlags | kSurfaceType | 1u, args.address & kSurfaceAddressMask,
+        0, args.format, args.size, args.parent
+    };
+    std::memcpy(base + view, &header, sizeof(header));
+}
+
+uint32_t FirstReferenceParent(uint8_t* base, uint32_t resource) {
+    const uint32_t common = X86_MEM32(resource);
+    if ((common & kResourceTypeMask) != kSurfaceType || (common & kPublicRefMask)) return 0;
+    return X86_MEM32(resource + offsetof(SurfaceViewHeader, parent));
+}
+
+// The original AddRef saves ESI on each level. Use those frames to walk
+// the chain without growing the host stack. Keep the caller-visible stack
+// contents, return addresses and volatile registers in this adapter.
+struct PublicReferenceFrames {
+    X86Context& ctx;
+    uint8_t* base;
+    const uint32_t end;
+
+    PublicReferenceFrames(X86Context& cpu, uint8_t* memory)
+        : ctx(cpu), base(memory), end(cpu.esp + 8) {
+        X86_PUSH32(ctx.esi);
+        ctx.esi = X86_MEM32(ctx.esp + 8);
+    }
+    uint32_t resource() const { return ctx.esi; }
+    void enterParent(uint32_t parent) {
+        X86_PUSH32(parent);
+        X86_PUSH32(0x217307u);
+        X86_PUSH32(ctx.esi);
+        ctx.esi = parent;
+    }
+    bool leave(uint32_t common) {
+        ctx.edx = common;
+        ctx.eax = common & kPublicRefMask;
+        ctx.esi = X86_MEM32(ctx.esp);
+        ctx.esp += 12; // saved ESI, return address, resource
+        return ctx.esp != end;
+    }
+};
+
+bool AddBurnoutPublicReference(X86Context& ctx, uint8_t* base) {
+    PublicReferenceFrames frames(ctx, base);
+    bool acquiredParent = false;
+    while (const uint32_t parent = FirstReferenceParent(base, frames.resource())) {
+        frames.enterParent(parent);
+        acquiredParent = true;
+    }
+    // Acquire ancestors before children. Preserve the original carry into
+    // the whole common word when the low 16-bit counter wraps.
+    for (;;) {
+        const uint32_t resource = frames.resource();
+        const uint32_t common = X86_MEM32(resource) + 1u;
+        X86_MEM32(resource) = common;
+        if (!frames.leave(common)) return acquiredParent;
+    }
+}
+
+void TraceSurfaceView(bool acquiredParent) {
+    static const bool trace = std::getenv("BO2_MATERIAL_TRACE") != nullptr;
+    if (!trace) return;
+    static thread_local unsigned hits[2]{};
+    auto& count = hits[acquiredParent];
+    if (++count == 1 || count % 10000 == 0)
+        LOGR("GPU surface view native parentChain %u count %u", unsigned(acquiredParent), count);
+}
+} // namespace
+
+X86_EXTERN_FUNC(__imp__sub_002172E0);
+X86_FUNC(sub_002172E0) {
+    if (!NativeBurnoutState()) return __imp__sub_002172E0(ctx, base);
+    AddBurnoutPublicReference(ctx, base);
+}
+
+X86_EXTERN_FUNC(__imp__sub_002173F0);
+X86_FUNC(sub_002173F0) {
+    if (!NativeBurnoutState()) return __imp__sub_002173F0(ctx, base);
+    constexpr uint32_t allocationTag = 0x64800000;
+    X86_PUSH32(ctx.esi);
+    X86_PUSH32(allocationTag);
+    X86_PUSH32(sizeof(SurfaceViewHeader));
+    X86_PUSH32(0x2173FDu);
+    sub_00128BBF(ctx, base);
+    const uint32_t view = ctx.eax;
+    if (view) {
+        const SurfaceViewArgs args{X86_MEM32(ctx.esp + 8), X86_MEM32(ctx.esp + 12),
+                                   X86_MEM32(ctx.esp + 16), X86_MEM32(ctx.esp + 20)};
+        InitializeSurfaceView(base, view, args);
+        ctx.esi = view;
+        ctx.ecx = args.format;
+        X86_PUSH32(args.parent);
+        X86_PUSH32(0x21743Bu);
+        const bool acquiredParent = AddBurnoutPublicReference(ctx, base);
+        ctx.eax = view;
+        TraceSurfaceView(acquiredParent);
+    }
+    ctx.esi = X86_MEM32(ctx.esp);
+    ctx.esp += 8 + sizeof(SurfaceViewArgs); // saved ESI, return address, arguments
 }

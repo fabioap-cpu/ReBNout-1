@@ -1,3 +1,4 @@
+#include "gpu/burnout/Material.h"
 #include "gpu/shaders.h"
 #include "gpu/vertex.h"
 
@@ -932,19 +933,113 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
     return s;
 }
 
-std::string PixelHlsl(const PixelKey& k) {
+#include "burnout/materials.inc"
+
+static std::string PixelHeader(const TexInfo* textures, bool twoSided) {
     std::string s = Common();
     s += PsHelpers();
     for (int i = 0; i < 4; i++) {
-        const TexInfo& t = k.tex[i];
+        const TexInfo& t = textures[i];
         const char* type = t.shadow ? "Texture2D<float>" : t.kind == kTex3D ? "Texture3D" : t.kind == kTexCube ? "TextureCube" : "Texture2D";
         s += F("%s tex%d : register(t%d);\n%s smp%d : register(s%d);\n", type, i, i, t.shadow ? "SamplerComparisonState" : "SamplerState", i, i);
     }
     s += F("float4 main(VOut i, bool front : SV_IsFrontFace) : SV_Target {\n");
     s += "    float4 tc0 = i.tc0, tc1 = i.tc1, tc2 = i.tc2, tc3 = i.tc3;\n";
-    s += k.two_sided ? "    float4 v0 = front ? i.d0 : i.b0, v1 = front ? i.d1 : i.b1;\n" : "    float4 v0 = i.d0, v1 = i.d1;\n";
+    s += twoSided ? "    float4 v0 = front ? i.d0 : i.b0, v1 = front ? i.d1 : i.b1;\n" : "    float4 v0 = i.d0, v1 = i.d1;\n";
     s += "    if (misc.w == 0) v1 = float4(0, 0, 0, 1);\n";
     s += "    float4 fogin = float4(fogcolor.rgb, saturate(i.fogamt));\n";
+    return s;
+}
+
+std::string burnout::MaterialSource(const Material& m) {
+    TexInfo textures[4]{};
+    auto& t = textures[0];
+    if (m.binding != Untextured) t.kind = kTex2D;
+    if (m.features & CubeMap) textures[1].kind = kTexCube;
+    if (m.binding == RenderTarget || m.binding == ScreenImage || m.binding == WideGlow)
+        t.flags = kTexTarget;
+    t.rect = m.binding == ScreenImage || m.binding == WideGlow;
+    std::string code = PixelHeader(textures, false);
+    auto flag = [&](const char* name, unsigned value) {
+        code += F("\n#define %s %u\n", name, value);
+    };
+    flag("TEST_ALPHA", !!(m.features & AlphaTest));
+    flag("CUTOUT", !!(m.features & Cutout));
+    if (m.family == Composite) {
+        code += "float2 uv = " + TexUv(t, 0, "tc0.xy") + ";\n";
+        code += kCompositeBody;
+    } else if (m.family == Surface || m.family == Shadow || m.family == SoftShadow || m.family == NoShadow) {
+        if (t.kind) code += "float2 uv = " + TexUv(t, 0, m.features & Projected ? "tc0.xy / tc0.w" : "tc0.xy") + ";\n";
+        flag("VERTEX_ONLY", !t.kind);
+        flag("WIDE_GLOW", m.binding == WideGlow);
+        flag("MASK_TARGET", m.family == Surface && t.flags);
+        flag("SOFT_SHADOW", m.family == SoftShadow);
+        flag("NO_SHADOW", m.family == NoShadow);
+        flag("RGB_MODE", m.colour);
+        flag("ALPHA_MODE", m.opacity);
+        code += kSurfaceBody;
+    } else {
+        flag("HAS_PAINT", !!t.kind);
+        flag("HAS_ENVIRONMENT", !!textures[1].kind);
+        flag("TINTED", m.family == Tinted || m.family == BrightTint);
+        flag("DOUBLE_BASE_LIGHT", m.family == BrightTint);
+        flag("EDGE_LIGHT", m.family == Edge);
+        flag("SPECULAR_ALPHA", m.family == Specular);
+        code += kVehicleBody;
+    }
+    code += "}\n";
+    return m.features & Quad ? QuadHlsl(std::move(code)) : code;
+}
+
+static std::string NativeMaterialSource(uint64_t key) {
+    for (const auto& material : burnout::materials) {
+        if (material.key == key) return burnout::MaterialSource(material);
+    }
+    return {};
+}
+
+// D3D12 opt-in. Accept only the observed material layouts. Empty selects
+// the full translator, including any title-specific hooks.
+std::string BurnoutPixelHlsl(const PixelKey& k) {
+    if (g_shader_hooks) return {};
+    if (k.programmable || k.mask != PixelKey::Mask::Dynamic) {
+        // Use the same native material definitions as the offline D3D12 bank.
+        // Match the complete state, including textures and alpha discard.
+        return NativeMaterialSource(Hash(&k, sizeof(k)));
+    }
+    std::string s = PixelHeader(k.tex, k.two_sided);
+    {
+        const auto& t = k.tex[0];
+        const auto& f = k.ff[0];
+        if (k.ff[1][0] != 1 || f[8] != 1 || t.shadow || (k.alphakill & ~1u)) return {};
+        const bool vertexOnly = t.kind == kTexNone && f[0] == 2 && f[1] <= 1 && f[4] == 2 && f[5] <= 1;
+        const bool glow = t.flags == (kTexTarget | kTexWide) && f[0] == 3 && f[4] == 3;
+        const bool mask = t.flags == kTexTarget && f[0] == 4 && f[4] == 4 && k.alphakill == 1;
+        if (!vertexOnly) {
+            if (t.kind != kTex2D || f[1] || f[2] != 2 || f[5] || f[6] != 2) return {};
+            if (t.flags && !mask && !glow) return {};
+            if ((f[0] != 3 && f[0] != 4 && f[0] != 5 && f[0] != 7) || f[4] < 2 || f[4] > 6) return {};
+            s += "float2 uv = " + TexUv(t, 0, k.proj & 1 ? "tc0.xy / tc0.w" : "tc0.xy") + ";\n";
+        }
+        s += F("\n#define VERTEX_ONLY %d\n#define WIDE_GLOW %d\n#define MASK_TARGET %d\n"
+               "#define CUTOUT %d\n#define RGB_MODE %u\n#define ALPHA_MODE %u\n#define TEST_ALPHA %d\n",
+               vertexOnly, glow, mask || glow, int(k.alphakill & 1), f[0], f[4], !!k.alphatest);
+        s += kSurfaceBody;
+    }
+    s += "}\n";
+    return k.quad ? QuadHlsl(std::move(s)) : s;
+}
+
+std::string PixelHlsl(const PixelKey& k) {
+    std::string s = PixelHeader(k.tex, k.two_sided);
+    if (k.mask == PixelKey::Mask::Composite) {
+        // RGB from the scene, opacity from vertex colour. Preserve the game's
+        // texel offset, edge correction, specular contribution and fog.
+        s += "    float2 uv = " + TexUv(k.tex[0], 0, "tc0.xy") + ";\n";
+        s += kCompositeBody;
+        s += "}\n";
+        return QuadHlsl(std::move(s));
+    }
     std::string body;
     if (k.programmable) {
         for (int i = 0; i < 4; i++) {
@@ -1004,8 +1099,12 @@ std::string PixelHlsl(const PixelKey& k) {
             else if (t.kind) body += F("float4 t%d = tex%d.Sample(smp%d, tc%d.xyz);\n", i, i, i, i);
             else body += F("float4 t%d = float4(1,1,1,1);\n", i);
             if (i == 0 && t.kind == kTex2D && (t.flags & kTexTarget) && !t.shadow) {
-                body += "if (projection.x == 0) discard;\n";
-                body += "if (projection.x == 2) { float2 p = " + uv + "; float2 h = 0.5 / texsize[0].xy; "
+                if (k.mask == PixelKey::Mask::Dynamic)
+                    body += "if (projection.x == 0) discard;\nif (projection.x == 2) ";
+                if (k.mask == PixelKey::Mask::Disabled)
+                    body += "discard;\n";
+                if (k.mask == PixelKey::Mask::Dynamic || k.mask == PixelKey::Mask::Soft)
+                    body += "{ float2 p = " + uv + "; float2 h = 0.5 / texsize[0].xy; "
                         "t0 = (tex0.SampleLevel(smp0,p+h,0) + tex0.SampleLevel(smp0,p-h,0) + "
                         "tex0.SampleLevel(smp0,p+float2(h.x,-h.y),0) + tex0.SampleLevel(smp0,p+float2(-h.x,h.y),0)) * 0.25; }\n";
             }

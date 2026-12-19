@@ -33,6 +33,9 @@ struct PixelKey {
     uint32_t flat = 0, two_sided = 0;
     uint32_t proj = 0;       // fixed function: bit per stage sampled at coordinates divided by w
     uint32_t quad = 0;       // a screen quad: QuadHlsl
+    // Distinct shader cache entries for the Burnout 2 D3D12 mask and composite passes.
+    enum class Mask : uint32_t { Dynamic, Original, Soft, Disabled, Composite };
+    Mask mask = Mask::Dynamic;
     uint32_t alphatest = 0;  // alpha test on: only then may the shader discard, which turns off early depth tests
     bool operator==(const PixelKey& o) const;
 };
@@ -55,6 +58,7 @@ struct FixedKey {
 };
 FixedKey MakeFixedKey(const State& s);
 std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode = 0, const FixedKey& f = {});
+std::string BurnoutPixelHlsl(const PixelKey& k);
 std::string PixelHlsl(const PixelKey& k);
 // a screen quad's vertex or pixel shader: texture coordinates as the quad was drawn, before its far edges were pulled out
 std::string QuadHlsl(std::string s);

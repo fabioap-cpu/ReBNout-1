@@ -28,6 +28,9 @@
 #include "kernel/disc.h"
 #include "xbe/xbe.h"
 
+#ifdef BO2_NATIVE_RENDERER
+#include "app/bo2_geometry.h"
+#endif
 extern const char kImageSha1[];  // the xbe build.bat recompiled into this executable, written by CMake
 
 namespace dispatch {
@@ -162,6 +165,9 @@ bool Current(const Target& target) {
     std::error_code ec;
     fs::file_time_type built = fs::last_write_time(CodeDll(*target.image), ec);
     if (ec) return false;
+#ifdef BO2_NATIVE_RENDERER
+    if (target.image->xbe == IMAGE_XBE && !bo2_geometry::Matches(CodeDll(*target.image))) return false;
+#endif
     std::ifstream f(StampFile(*target.image));
     bool built_release = target.image->xbe != IMAGE_XBE || Sha1(target.xbe) == kImageSha1;
     if (!f) return built_release && built > fs::last_write_time(ExeDir() / (target.image->exe + L".exe"), ec);
@@ -184,8 +190,7 @@ bool ReadXbe(const GameFiles& game, const char* name, std::vector<uint8_t>& out)
     return disc && disc->Load(name, out);
 }
 
-std::vector<Target> StaleTargets(const GameFiles& game, std::vector<Image>& images) {
-    std::vector<Target> stale;
+bool FindStaleTargets(const GameFiles& game, std::vector<Image>& images, std::vector<Target>& stale) {
     for (Image& image : images) {
         Target target{&image};
         if (!ReadXbe(game, image.xbe.c_str(), target.xbe)) {
@@ -193,10 +198,19 @@ std::vector<Target> StaleTargets(const GameFiles& game, std::vector<Image>& imag
             continue;
         }
         image.config = ConfigFor(image.xbe, target.xbe);
-        if (!StampFor(image, target.xbe, target.stamp) || Current(target)) continue;
+        if (!StampFor(image, target.xbe, target.stamp)) {
+#ifdef BO2_NATIVE_RENDERER
+            if (image.xbe == IMAGE_XBE) {
+                LOGE("Game code: cannot read the executable stamp for %ls.exe", image.exe.c_str());
+                return false;
+            }
+#endif
+            continue;
+        }
+        if (Current(target)) continue;
         stale.push_back(std::move(target));
     }
-    return stale;
+    return true;
 }
 
 // a source to compile and the object it makes
@@ -236,6 +250,13 @@ void AddJobs(const Image& image, std::vector<Job>& jobs) {
         std::error_code ec;
         job.bytes = fs::file_size(job.source, ec);
         fs::file_time_type built = fs::last_write_time(job.object, ec);
+#ifdef BO2_NATIVE_RENDERER
+        // Never reuse an object from an older, unmodified translation.
+        if (image.xbe == IMAGE_XBE && bo2_geometry::NativeObject(name)) {
+            jobs.push_back(std::move(job));
+            continue;
+        }
+#endif
         if (!ec && built > shared && built > fs::last_write_time(job.source, ec)) continue;
         jobs.push_back(std::move(job));
     }
@@ -414,6 +435,10 @@ bool Link(const Target& target, Processes& run) {
         std::wstring hint = L" If the game is already running, close it, then start it again.";
         return RecordFailure(L"Linking " + dll + L" failed." + hint);
     }
+#ifdef BO2_NATIVE_RENDERER
+    if (image.xbe == IMAGE_XBE && !bo2_geometry::Matches(CodeDll(image)))
+        return RecordFailure(L"The compiled DLL is missing native geometry. Restore the matching compiler folder.");
+#endif
     std::ofstream(StampFile(image)) << target.stamp << "\n";
     return true;
 }
@@ -421,6 +446,14 @@ bool Link(const Target& target, Processes& run) {
 bool Build(std::vector<Target>& targets) {
     Processes run;
     if (!Translate(targets, run)) return false;
+#ifdef BO2_NATIVE_RENDERER
+    for (const Target& target : targets) {
+        if (target.image->xbe != IMAGE_XBE) continue;
+        if (!bo2_geometry::Prepare(WorkDir(*target.image), Sha1))
+            return RecordFailure(L"The generated game code does not match the native renderer. Restore the matching compiler folder.");
+        LOGR("Game code: native geometry verified in five partitions");
+    }
+#endif
     std::vector<Job> jobs;
     for (const Target& target : targets) AddJobs(*target.image, jobs);
     if (!Compile(jobs, run)) return false;
@@ -752,16 +785,29 @@ bool BuildWithWindow(std::vector<Target>& targets) {
 }  // namespace
 
 bool PrepareGameCode(const GameFiles& game) {
+#ifdef BO2_NATIVE_RENDERER
+    if (Sha1(game.xbe) != kImageSha1) {
+        MessageBoxW(nullptr, L"This native renderer requires the original European Burnout 2 release.", kGame.title, MB_ICONERROR);
+        return false;
+    }
+#endif
     // one build at a time: a second copy of the game started meanwhile waits for it, then finds the DLL current
     std::wstring mutex_name = std::wstring(kGame.name) + L"-GameCode";
     HANDLE lock = CreateMutexW(nullptr, FALSE, mutex_name.c_str());
     WaitForSingleObject(lock, INFINITE);
     std::vector<Image> images = Images();
-    std::vector<Target> stale = StaleTargets(game, images);
-    for (const Target& target : stale) LOGR("Game code: building %ls.dll", target.image->exe.c_str());
-    bool built = stale.empty() || BuildWithWindow(stale);
+    std::vector<Target> stale;
+    const bool checked = FindStaleTargets(game, images, stale);
+    if (checked)
+        for (const Target& target : stale) LOGR("Game code: building %ls.dll", target.image->exe.c_str());
+    bool built = checked && (stale.empty() || BuildWithWindow(stale));
     ReleaseMutex(lock);
     CloseHandle(lock);
+    if (!checked) {
+        MessageBoxW(nullptr, L"The game executable could not be verified. Restore its original filename and location.",
+                    kGame.title, MB_ICONERROR);
+        return false;
+    }
     if (!built) return false;
     for (const Image& image : images)
         if (image.xbe == IMAGE_XBE && dispatch::Load(CodeDll(image))) return true;
