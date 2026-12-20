@@ -294,10 +294,13 @@ struct CommandAudit {
         }
     } walk, commands;
     uint64_t mirrored = 0, repairs = 0, pending = 0;
+    uint64_t emptyPolls = 0, rejectedRanges = 0, decoderCalls = 0, directRewinds = 0;
     uint64_t engine = 0, directInline = 0, endFallback = 0, xdk[4]{};
     void Report(unsigned frame) const {
         LOGR("GPU native state frame %u mirrored %llu repaired %llu pending %llu", frame, mirrored, repairs, pending);
         walk.Report("Walk", frame);
+        LOGR("GPU scratch frame %u empty %llu rejected %llu decodes %llu directRewinds %llu",
+             frame, emptyPolls, rejectedRanges, decoderCalls, directRewinds);
         commands.Report("RunCommands", frame);
         LOGR("GPU geometry frame %u engine %llu directInline %llu endFallback %llu stream %llu indexed %llu up %llu indexedUp %llu",
              frame, engine, directInline, endFallback, xdk[0], xdk[1], xdk[2], xdk[3]);
@@ -310,7 +313,34 @@ static CommandAudit* const g_command_audit = []() -> CommandAudit* {
     return &counters;
 }();
 
-void Walk(uint32_t end);
+void DecodePending(uint32_t end);
+
+// The translated library can advance the device cursor without an HLE
+// callback. Observe it at every ordering boundary. Equal cursors prove
+// there is no unread payload, even when the last operation was a rewind.
+inline void Walk(uint32_t end) {
+    if (g_command_audit) ++g_command_audit->walk.calls;
+    if (end == g_walk) {
+        if (g_command_audit) ++g_command_audit->emptyPolls;
+        return;
+    }
+    if (g_command_audit && g_walk && end > g_walk) ++g_command_audit->walk.nonempty;
+    if (!g_walk || end < g_walk || end > g_scratch_push + g_scratch_size) {
+        if (g_command_audit) ++g_command_audit->rejectedRanges;
+        return;
+    }
+    if (g_command_audit) ++g_command_audit->decoderCalls;
+    DecodePending(end);
+}
+
+constexpr uint32_t kMinScratch = 0x10000;
+
+uint32_t RewindScratch() {
+    SetDev(kDevPush, g_scratch_push);
+    SetDev(kDevThreshold, g_scratch_push + g_scratch_size - 0x1000);
+    g_walk = g_scratch_push;
+    return g_scratch_push;
+}
 
 // Hardware commands a caller still pushes go to a scratch buffer, rewound at every request once Walk has read it
 uint32_t ScratchPush(uint64_t bytes = 0) {
@@ -319,7 +349,7 @@ uint32_t ScratchPush(uint64_t bytes = 0) {
         return 0;
     }
     Walk(Dev(kDevPush));
-    uint32_t need = std::max<uint32_t>(0x10000, uint32_t(bytes + 0x1FFF) & ~0xFFFu);
+    uint32_t need = std::max<uint32_t>(kMinScratch, uint32_t(bytes + 0x1FFF) & ~0xFFFu);
     if (need > g_scratch_size) {
         // Preserve the live buffer and device pointers if growth fails.
         uint32_t replacement = mem::AllocContiguous(need, 0, 0xFFFFFFFF, 0x1000);
@@ -328,10 +358,7 @@ uint32_t ScratchPush(uint64_t bytes = 0) {
         g_scratch_push = replacement;
         g_scratch_size = need;
     }
-    SetDev(kDevPush, g_scratch_push);
-    SetDev(kDevThreshold, g_scratch_push + g_scratch_size - 0x1000);
-    g_walk = g_scratch_push;
-    return g_scratch_push;
+    return RewindScratch();
 }
 
 gpu::Surface SurfaceOf(uint32_t header) {
@@ -1827,12 +1854,7 @@ bool StoreConstantPacket(uint32_t head, uint32_t method, uint32_t words, uint32_
 
 // reads the commands pushed since the last call: vertex data between a begin and an end is drawn, visibility tests
 // are run, constants are stored, the rest is skipped
-void Walk(uint32_t end) {
-    if (g_command_audit) {
-        ++g_command_audit->walk.calls;
-        if (g_walk && end > g_walk) ++g_command_audit->walk.nonempty;
-    }
-    if (!g_walk || end < g_walk || end > g_scratch_push + g_scratch_size) return;
+void DecodePending(uint32_t end) {
     for (uint32_t p = g_walk; p + 4 <= end;) {
         // count in bits 18 to 28, bit 30 keeps the method for every value
         uint32_t head = R32(p), method = head & 0x1FFC, n = (head >> 18) & 0x7FF;
@@ -1875,11 +1897,22 @@ HLE_STDCALL(D3DDevice_DrawIndexedVerticesUP, 5) {
 }
 
 namespace d3d {
-// The three state setters below replace the European XDK entry points
-// only when the guest queue has no outstanding writes. Keep the visible
-// cursor so callers that check remaining command space behave as before.
+// Callers have validated an empty queue under g_lock. At rollover check
+// the cursor again after any report-page allocation. ScratchPush(0) would
+// only poll this same empty queue and reset it when the buffer is large
+// enough. Unexpected pending work remains untouched for the XDK path.
+static uint32_t BurnoutReservation(uint32_t cursor) {
+    if (cursor < Dev(kDevThreshold)) return cursor;
+    if (g_push_begin || cursor != g_walk || cursor != Dev(kDevPush)) return 0;
+    if (g_scratch_size < kMinScratch) return ScratchPush();
+    if (g_command_audit) ++g_command_audit->directRewinds;
+    return RewindScratch();
+}
+
+// Cursor is read under g_lock by the caller. A cursor supplied by the
+// title (viewport) must also match the current device value.
 static bool BurnoutQueueReady(uint32_t cursor, uint32_t bytes) {
-    return !g_push_begin && g_walk && cursor == g_walk && cursor == Dev(kDevPush) &&
+    return !g_push_begin && g_walk && cursor == g_walk &&
            R32(kDevicePtr) == kDevice && cursor >= g_scratch_push && g_scratch_size >= bytes &&
            cursor - g_scratch_push <= g_scratch_size - bytes;
 }
@@ -1889,7 +1922,8 @@ bool TryBurnoutScissor(uint32_t count, uint32_t exclusive, uint32_t rect) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     uint32_t cursor = Dev(kDevPush);
     if (!BurnoutQueueReady(cursor, 36)) return false;
-    if (cursor >= Dev(kDevThreshold) && !(cursor = ScratchPush())) return false;
+    cursor = BurnoutReservation(cursor);
+    if (!cursor) return false;
     // Preserve the game's rectangle for its own state queries. Applying this
     // window as an additional host scissor clips the white menu text pass
     // to the selected row. Leave the existing host viewport/scissor intact.
@@ -1910,7 +1944,8 @@ bool TryBurnoutBufferLock(uint32_t resource, uint32_t flags, uint32_t& data) {
     if (!(flags & 0x10)) {
         uint32_t cursor = Dev(kDevPush);
         if (!BurnoutQueueReady(cursor, 8)) return false;
-        if (cursor >= Dev(kDevThreshold) && !(cursor = ScratchPush())) return false;
+        cursor = BurnoutReservation(cursor);
+        if (!cursor) return false;
         // The host rebuilds vertex inputs from the resource. Invalidate
         // tracked content in place of NV097_BREAK_VERTEX_BUFFER_CACHE.
         g_walk = cursor + 8;
@@ -1927,7 +1962,8 @@ bool TryBurnoutBufferLock(uint32_t resource, uint32_t flags, uint32_t& data) {
 // Programmable offsets and custom depth planes keep their original code.
 bool TryBurnoutViewport(uint32_t device, uint32_t cursor, uint32_t& flags) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
-    if (device != kDevice || !BurnoutQueueReady(cursor, 32) || cursor >= Dev(kDevThreshold)) return false;
+    if (device != kDevice || cursor != Dev(kDevPush) || !BurnoutQueueReady(cursor, 32) ||
+        cursor >= Dev(kDevThreshold)) return false;
     const auto& v = g_state.viewport;
     flags = Dev(8);
     // SetScreenSpaceOffset at 0x216D60 adds the Xbox raster bias before
@@ -1972,9 +2008,10 @@ uint32_t TryBurnoutVisibility(bool begin, uint32_t index, uint32_t& page, uint32
             SetDev(0x3bc, page);
         }
     }
-    if (cursor >= Dev(kDevThreshold) && !(cursor = ScratchPush())) return 0;
+    cursor = BurnoutReservation(cursor);
+    if (!cursor) return 0;
     if (begin) {
-        ApplyVisibilityMethod(gpu::kMClearReport, 1);
+        if (g_backend) g_backend->ClearReport();
         SetSimple(gpu::kMCountEnable, 1);
     } else {
         const uint32_t report = page + index * 16;
@@ -1996,11 +2033,8 @@ uint32_t TryBurnoutVertexColor(uint32_t slot, uint32_t rgba) {
     uint32_t cursor = Dev(kDevPush);
     if (cursor != g_walk || cursor < g_scratch_push || g_scratch_size < 8 ||
         cursor - g_scratch_push > g_scratch_size - 8) return 0;
-    // Match D3DDevice_MakeSpace on the empty queue, including its cursor reset.
-    if (cursor >= Dev(kDevThreshold)) {
-        cursor = ScratchPush();
-        if (!cursor) return 0;
-    }
+    cursor = BurnoutReservation(cursor);
+    if (!cursor) return 0;
     SetPackedAttribute(slot, rgba);
     g_walk = cursor + 8;
     SetDev(kDevPush, g_walk);

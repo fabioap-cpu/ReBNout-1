@@ -28,6 +28,11 @@
 #include "core/log.h"
 #include "gpu/backend.h"
 #include "gpu/simple_dirty.h"
+#include "gpu/texture.h"
+#if defined(BO2_NATIVE_RENDERER) && defined(BO2_LOCAL_STAGES)
+#include "gpu/burnout/NativeDraw.h"
+#define BO2_PACKET_QUEUE
+#endif
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
 
@@ -44,7 +49,7 @@ constexpr uint32_t kHeaderRing = 1u << 20;  // guest memory for header copies; a
 
 enum class WaitFor : uint8_t { ReadBack, Resource, Fence, Flush, Copy, Frame, Count };
 
-enum class Op : uint8_t { State, Draw, Clear, Copy, Present, Sync, RecordLate, Flush, Gamma, ClearReport, GetReport };
+enum class Op : uint8_t { State, Draw, Mesh, Packet, ClearView, Clear, Copy, Present, Sync, RecordLate, Flush, Gamma, ClearReport, GetReport };
 
 struct Cmd {
     Op op;
@@ -53,11 +58,20 @@ struct Cmd {
     uint32_t data = 0, size = 0;  // bytes in Batch::bytes
     int32_t vs = -1, ps = -1;     // index in Batch::vs / ps: the shader changed
     Surface s1, s2;
+#ifdef BO2_PACKET_QUEUE
+    uint32_t view = 0;
+#endif
 };
 
 struct Batch {
     uint64_t id = 0;
     std::vector<Cmd> cmds;
+    std::vector<NativeMesh> meshes;
+#ifdef BO2_PACKET_QUEUE
+    std::vector<NativeDrawPacket> packets;
+    std::vector<VertexConstants> constants;
+    std::vector<ClearView> views;
+#endif
     std::vector<uint8_t> bytes;
     std::vector<std::shared_ptr<VertexShader>> vs;
     std::vector<std::shared_ptr<PixelShader>> ps;
@@ -120,19 +134,57 @@ public:
     bool Init(uint32_t width, uint32_t height) override {
         width_ = width;
         height_ = height;
-        if (inner_->Init(width, height)) return true;
+        if (inner_->Init(width, height)) {
+            StartPacketStream();
+            return true;
+        }
         if (!live_) return false;
         LOGE("Renderer: %s could not be started", app::RendererName(renderer_));
-        return StartOther(renderer_);
+        if (!StartOther(renderer_)) return false;
+        StartPacketStream();
+        return true;
     }
 
     void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) override {
         auto t = diag::Perf() ? Clock::now() : Clock::time_point{};
-        SendState(s);
         Cmd c{Op::Draw};
-        c.a = prim;
-        c.b = start;
-        c.c = count;
+#ifdef BO2_NATIVE_RENDERER
+        if (inner_->AcceptsNativeMeshes()) {
+            auto& mesh = cur_->meshes.emplace_back();
+            if (CaptureNativeMesh(s, prim, start, count, mesh)) {
+                c.op = Op::Mesh;
+                c.a = uint32_t(cur_->meshes.size() - 1);
+            } else {
+                cur_->meshes.pop_back();
+            }
+        }
+#endif
+#ifdef BO2_PACKET_QUEUE
+        if (packet_frame_ && c.op == Op::Mesh) {
+            c.op = Op::Packet;
+            c.b = uint32_t(cur_->packets.size());
+            auto& packet = cur_->packets.emplace_back();
+            CaptureNativeDraw(s, cur_->meshes[c.a], packet);
+            packet.rt = Snapshot(s.rt);
+            packet.zs = Snapshot(s.zs);
+            // Consecutive draws often share the whole vertex constant buffer.
+            // Use an index rather than a pointer into a growing vector.
+            if (cur_->constants.empty() ||
+                std::memcmp(&cur_->constants.back(), &s.vsc, sizeof(s.vsc)) != 0)
+                cur_->constants.push_back(s.vsc);
+            c.c = uint32_t(cur_->constants.size() - 1);
+        } else
+#endif
+        {
+            // The alternate renderers and diagnostic tools consume a state
+            // stream. Its delta history stays intact while packets are active.
+            SendState(s, c.op != Op::Mesh);
+        }
+        if (c.op == Op::Draw) {
+            c.a = prim;
+            c.b = start;
+            c.c = count;
+        }
         if (indices) {
             c.d = 1;
             c.data = Put(indices, size_t(count) * 2);
@@ -150,8 +202,17 @@ public:
 
     void Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z, uint32_t stencil) override {
         auto t = Clock::now();
-        SendState(s);
         Cmd c{Op::Clear};
+#ifdef BO2_PACKET_QUEUE
+        if (packet_frame_) {
+            c.op = Op::ClearView;
+            c.view = uint32_t(cur_->views.size());
+            cur_->views.push_back({Snapshot(s.rt), Snapshot(s.zs), s.viewport});
+        } else
+#endif
+        {
+            SendState(s);
+        }
         c.a = count;
         c.b = flags;
         c.c = color;
@@ -179,9 +240,9 @@ public:
         c.b = count && src_rects ? Scratch(kernel::HostPtr(src_rects), count * 16) : 0;
         c.c = count && dst_points ? Scratch(kernel::HostPtr(dst_points), count * 8) : 0;
         c.s1 = src;
-        c.s1.header = Header(src.header);
+        c.s1.header = Header(src.header, &c.s1.queuedExtent);
         c.s2 = dst;
-        c.s2.header = Header(dst.header);
+        c.s2.header = Header(dst.header, &c.s2.queuedExtent);
         cur_->cmds.push_back(c);
         Use(src.header);
         Use(dst.header);
@@ -192,8 +253,14 @@ public:
     void Present(const Surface& front) override {
         auto t = Clock::now();
         Cmd c{Op::Present};
+#ifdef BO2_PACKET_QUEUE
+        // Latch the next frame before submitting. Both threads then switch
+        // at the same boundary, without having to wait for the GPU.
+        packet_frame_ = inner_->WantsDrawPackets();
+        c.a = packet_frame_;
+#endif
         c.s1 = front;
-        c.s1.header = Header(front.header);
+        c.s1.header = Header(front.header, &c.s1.queuedExtent);
         cur_->cmds.push_back(c);
         Use(front.header);
         uint64_t id = Submit();
@@ -312,7 +379,15 @@ private:
     }
 
     // the new renderer starts without the old one's targets: nothing it holds is newer than guest memory
+    void StartPacketStream() {
+#ifdef BO2_PACKET_QUEUE
+        packet_frame_ = inner_->WantsDrawPackets();
+        inner_->BeginPacketFrame(packet_frame_);
+#endif
+    }
+
     void Restarted() {
+        StartPacketStream();
         if (!ramp_.empty()) inner_->SetGamma(ramp_.data());
         written_.clear();
     }
@@ -363,12 +438,16 @@ private:
 
     // A header as it is now. The console's push buffer takes a texture's format and address, and a surface's or vertex
     // buffer's address, when they are set; the title points the same header elsewhere before the GPU gets there.
-    uint32_t Header(uint32_t header) {
+    uint32_t Header(uint32_t header, SurfaceExtent* extent = nullptr) {
+        if (extent) *extent = {};
         if (!header || !ring_) return header;
         // vertex buffer, index buffer and palette headers are 12 bytes: reading 20 can run off the end of the heap
         const uint32_t type = kernel::R32(header) & 0x70000;  // 0 vertex, 0x10000 index, 0x30000 palette
         uint8_t now[kHeaderBytes] = {};
         std::memcpy(now, kernel::HostPtr(header), type < 0x20000 || type == 0x30000 ? 12 : kHeaderBytes);
+        // Capture size before the cache hit: the same header can be a
+        // sampled texture and a render target in the same frame.
+        if (extent && renderer_ == app::Renderer::D3D12) *extent = CaptureSurfaceExtent(now);
         Recent<HeaderCopy>& r = recent_headers_[(header >> 3) & 63];
         HeaderCopy& c = r.key == header ? *r.value : headers_[header];
         r = {header, &c};
@@ -377,6 +456,11 @@ private:
         c.made = ring_pos_;
         std::memcpy(c.bytes, now, kHeaderBytes);
         return c.at;
+    }
+
+    Surface Snapshot(Surface surface) {
+        surface.header = Header(surface.header, &surface.queuedExtent);
+        return surface;
     }
 
     // a field of the render thread's State, when it differs from what was sent
@@ -397,27 +481,45 @@ private:
     }
 
     // simple whole, or only the pieces the title marked when its Direct3D layer marks every write
-    void SendSimple(const State& s) {
+    void SendSimple(const State& s, bool legacyBindings) {
+        constexpr size_t count = kMCountEnable >> 2;
+        constexpr size_t countBlock = count / kSimplePiece * kSimplePiece;
+        constexpr size_t blockEnd = countBlock + kSimplePiece;
         static_assert(sizeof(State::simple) == sizeof(g_simple_dirty) * 8 * kSimplePiece * sizeof(uint32_t));
         if (!g_simple_tracked) {
             DeltaRange({At(s, &s.simple), sizeof(s.simple)}, reinterpret_cast<const uint8_t*>(&s));
+            deferred_count_ = false;
             return;
+        }
+        // A legacy draw, a clear or a backend switch must see the actual
+        // count register even if no state writer ran after the native draw.
+        if (legacyBindings && deferred_count_) {
+            MarkSimple(count);
+            deferred_count_ = false;
         }
         for (size_t w = 0; w < g_simple_dirty.size(); w++) {
             for (uint64_t bits = g_simple_dirty[w]; bits; bits &= bits - 1) {
                 size_t first = (w * 64 + size_t(std::countr_zero(bits))) * kSimplePiece;
-                Delta(&sent_.simple[first], &s.simple[first], kSimplePiece * sizeof(uint32_t));
+                if (!legacyBindings && first == countBlock) {
+                    // This draw carries the flag in NativeMesh. Send changes
+                    // on both sides, keeping the worker's old word in sent_.
+                    Delta(&sent_.simple[first], &s.simple[first], (count - first) * sizeof(uint32_t));
+                    Delta(&sent_.simple[count + 1], &s.simple[count + 1], (blockEnd - count - 1) * sizeof(uint32_t));
+                    deferred_count_ = sent_.simple[count] != s.simple[count];
+                } else {
+                    Delta(&sent_.simple[first], &s.simple[first], kSimplePiece * sizeof(uint32_t));
+                }
             }
             g_simple_dirty[w] = 0;
         }
     }
 
     // what changed since the last command, in 64 byte pieces
-    void SendState(const State& s) {
+    void SendState(const State& s, bool legacyBindings = true) {
         const uint8_t* now = reinterpret_cast<const uint8_t*>(&s);
         Cmd c{Op::State};
         size_t first = cur_->bytes.size();
-        SendSimple(s);
+        SendSimple(s, legacyBindings);
         for (const Range& r : ranges_) DeltaRange(r, now);
         std::array<uint32_t, 4> textures;
         for (size_t i = 0; i < 4; i++) textures[i] = Header(s.textures[i]);
@@ -425,12 +527,14 @@ private:
         std::array<uint32_t, 4> palettes;
         for (size_t i = 0; i < 4; i++) palettes[i] = Header(s.palettes[i]);
         Delta(&sent_.palettes, &palettes, sizeof(palettes));
-        auto streams = s.streams;
-        for (auto& st : streams) st.vb = Header(st.vb);
-        Delta(&sent_.streams, &streams, sizeof(streams));
+        if (legacyBindings) {
+            auto streams = s.streams;
+            for (auto& st : streams) st.vb = Header(st.vb);
+            Delta(&sent_.streams, &streams, sizeof(streams));
+        }
         Surface rt = s.rt, zs = s.zs;
-        rt.header = Header(rt.header);
-        zs.header = Header(zs.header);
+        rt.header = Header(rt.header, &rt.queuedExtent);
+        zs.header = Header(zs.header, &zs.queuedExtent);
         Delta(&sent_.rt, &rt, sizeof(rt));
         Delta(&sent_.zs, &zs, sizeof(zs));
         if (s.vs.get() != sent_.vs.get()) {
@@ -505,6 +609,12 @@ private:
             for (const Cmd& c : b->cmds) Execute(*b, c);
             uint64_t id = b->id;
             b->cmds.clear();
+            b->meshes.clear();
+#ifdef BO2_PACKET_QUEUE
+            b->packets.clear();
+            b->constants.clear();
+            b->views.clear();
+#endif
             b->bytes.clear();
             b->vs.clear();
             b->ps.clear();
@@ -521,7 +631,7 @@ private:
     }
 
     void Execute(const Batch& b, const Cmd& c) {
-        const uint8_t* data = b.bytes.data() + c.data;
+        const uint8_t* data = b.bytes.empty() ? nullptr : b.bytes.data() + c.data;
         switch (c.op) {
             case Op::State: {
                 uint8_t* s = reinterpret_cast<uint8_t*>(&state_);
@@ -536,9 +646,25 @@ private:
                 break;
             }
             case Op::Draw: inner_->Draw(state_, c.a, c.b, c.c, c.d ? data : nullptr); break;
+            case Op::Mesh: inner_->DrawMesh(state_, b.meshes[c.a], c.d ? data : nullptr); break;
             case Op::Clear: inner_->Clear(state_, c.a, c.size ? data : nullptr, c.b, c.c, c.f, c.d); break;
             case Op::Copy: inner_->Copy(c.s1, c.s2, c.a, c.b, c.c, c.f, c.g); break;
-            case Op::Present: inner_->Present(c.s1); break;
+            case Op::Present:
+                inner_->Present(c.s1);
+#ifdef BO2_PACKET_QUEUE
+                inner_->BeginPacketFrame(c.a != 0);
+#endif
+                break;
+            case Op::Packet:
+#ifdef BO2_PACKET_QUEUE
+                inner_->DrawPacket(b.packets[c.b], b.constants[c.c], b.meshes[c.a], c.d ? data : nullptr);
+#endif
+                break;
+            case Op::ClearView:
+#ifdef BO2_PACKET_QUEUE
+                inner_->ClearPacket(b.views[c.view], c.a, c.size ? data : nullptr, c.b, c.c, c.f, c.d);
+#endif
+                break;
             case Op::Sync: inner_->Sync(c.a, 0); break;
             case Op::RecordLate: inner_->RecordLate(c.a); break;
             case Op::Flush: inner_->Flush(); break;
@@ -550,6 +676,9 @@ private:
 
     std::unique_ptr<Backend> inner_;
     bool live_;
+#ifdef BO2_PACKET_QUEUE
+    bool packet_frame_ = false;
+#endif
     app::Renderer renderer_;
     uint32_t width_ = 0, height_ = 0;  // the guest size Init had, for a renderer swapped in
     std::vector<Range> ranges_;
@@ -574,6 +703,7 @@ private:
     uint64_t ring_pos_ = 0;
     Batch* cur_ = nullptr;
     State sent_;  // the state as the render thread will have it
+    bool deferred_count_ = false;  // only native submissions have seen the latest visibility flag
     std::unordered_map<uint32_t, uint64_t> last_use_;
     std::unordered_set<uint32_t> written_;  // surfaces drawn since their last read-back, by data address
     std::unordered_set<uint64_t> logged_;   // perf diagnostic: read-backs named once, by address and kind

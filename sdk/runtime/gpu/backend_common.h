@@ -123,6 +123,10 @@ struct PsoKey {
     float zslope;
     uint32_t rtfmt;
     uint32_t sprite;  // DrawShaders::sprite
+#ifdef BO2_LOCAL_STAGES
+    uint32_t particleLayer;  // Accumulate opacity independently of the scene's alpha.
+    uint32_t roadPaint;      // Translucent road pigment writes albedo, never light.
+#endif
 };
 
 // Blit's settings past the source and its rectangle
@@ -249,7 +253,10 @@ bool LatchCpuWrite(TargetBase& t);
 std::vector<uint8_t> LatchCpuChanges(TargetBase& t);
 uint64_t TargetMapKey(uint32_t data, bool depth);
 RECT ScaledRect(const TargetBase& t, int x0, int y0, int x1, int y1);
-RECT ViewportScissorRect(const State& s, uint32_t gw, float w, float h);
+RECT ViewportScissorRect(const Viewport& viewport, const uint32_t* clip, uint32_t gw, float w, float h);
+inline RECT ViewportScissorRect(const State& s, uint32_t gw, float w, float h) {
+    return ViewportScissorRect(s.viewport, s.scissor_count ? s.scissors.data() : nullptr, gw, w, h);
+}
 
 // shaders and pipeline keys
 DrawShaders ClassifyShaders(const State& s, const Assembled& a, uint32_t count);
@@ -258,8 +265,14 @@ uint64_t VertexKey(const State& s, const Assembled& a, const DrawShaders& sh);
 std::string VertexHlsl(const State& s, const Assembled& a, const DrawShaders& sh);
 std::string SpriteHlsl();
 void KeyBlend(const State& s, PsoKey& k);
-void KeyDepthStencil(const State& s, const Assembled& a, const TargetBase* ds, PsoKey& k);
-void KeyRasterizer(const State& s, const Assembled& a, PsoKey& k);
+void KeyDepthStencil(const State& s, Topology topology, const TargetBase* ds, PsoKey& k);
+void KeyRasterizer(const State& s, Topology topology, PsoKey& k);
+inline void KeyDepthStencil(const State& s, const Assembled& a, const TargetBase* ds, PsoKey& k) {
+    KeyDepthStencil(s, a.topology, ds, k);
+}
+inline void KeyRasterizer(const State& s, const Assembled& a, PsoKey& k) {
+    KeyRasterizer(s, a.topology, k);
+}
 bool UnitTexcoords(const Assembled& a);
 bool AnyStageWraps(const State& s);
 D3D_PRIMITIVE_TOPOLOGY PrimitiveTopology(const Assembled& a);
@@ -274,9 +287,17 @@ void FillDepthConstants(const State& s, const DrawShaders& sh, const PsoKey& k, 
 // target_scale: host pixels per console pixel of the bound target
 float RenderTargetShift(const State& s, const DrawShaders& sh, float target_scale);
 // rt_shift: RenderTargetShift, for the stages that read a target
-void FillTextureConstants(const State& s, const StageInfo& stages, float rt_shift, DrawConstants& c);
+void FillTextureConstants(const State& s, const StageInfo& stages, float rt_shift, DrawConstants& c,
+                          const DrawTextureBindings* images = nullptr);
 void FillTransformConstants(const State& s, GuestExtent size, DrawConstants& c);
 void FillLightConstants(const State& s, const FixedKey& fk, DrawConstants& c);
+
+#ifdef BO2_LOCAL_STAGES
+// Replaces combiner, texture, transform and light setup for the Remaster bank.
+// colourMap is the descriptor already resolved when binding stage zero.
+void FillRemasterConstants(const State& s, const DrawShaders& sh, GuestExtent size, const StageInfo& stages,
+                           const TextureDesc& colourMap, float rt_shift, DrawConstants& c);
+#endif
 
 // CopyRects' guest lists
 GuestRect ReadGuestRect(uint32_t rects, uint32_t i);

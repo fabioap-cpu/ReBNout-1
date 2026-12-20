@@ -4,13 +4,13 @@ Port experimental de **Burnout 2: Point of Impact** da Xbox original para Window
 
 **O jogo não está incluído.** Precisas da tua própria cópia da edição europeia. O primeiro arranque gera a biblioteca do jogo localmente.
 
-## v0.2.0 — Renderizador nativo Direct3D 12
+## v0.3.0 — Remaster e HUD em alta resolução
 
-Esta versão usa submissão direta de geometria, materiais em HLSL e um banco local de shaders. A lógica mantém os 60 FPS originais.
+O ZIP abre com **Style Remaster** em Direct3D 12. Em **Pause → Options → Graphics**, seleciona **Style** para alternar entre Remaster e Original. A escolha fica guardada e é independente do perfil de qualidade. O jogo mantém os 60 FPS e as regras de condução originais.
 
-Extrai o ZIP completo numa pasta nova. Copia apenas a tua pasta de gravações hdd e os teus dados do jogo em assets. A primeira execução compila uma nova Burnout2.dll a partir da tua cópia europeia. Não reutilizes a DLL nem a pasta compiler da versão anterior.
+O conta-rotações, a agulha, as barras de boost e de Crash e a tipografia do HUD foram redesenhados com formas vetoriais. O jogo continua a controlar a posição, a velocidade, as mudanças e o enchimento das barras. Os ícones ainda sem desenho vetorial usam a tua cópia local. A Remaster também altera os materiais, o asfalto, os céus, as luzes, as sombras e os reflexos.
 
-A bateria de diagnóstico incluiu Face Off, Pursuit, provas para dois jogadores e a repetição de Crash. Os ensaios cobrem segmentos de jogo. Persistem caminhos de compatibilidade para recursos, comandos e estados gráficos não cobertos. A equivalência visual integral com a Xbox ainda está por demonstrar.
+Para atualizar, extrai o ZIP completo numa **pasta nova**. Transfere apenas os dados do jogo em `assets` e, se quiseres manter as gravações, a pasta `hdd`. Deixa o novo executável gerar a sua própria `Burnout2.dll`. Mantém a pasta `compiler` do novo ZIP intacta.
 
 ## Como jogar
 
@@ -57,6 +57,6 @@ Suporta comandos via SDL3 e teclado na porta 1 com a janela ativa.
 
 ## Compatibilidade e desenvolvimento
 
-Usa Windows x64, CPU compatível com x86-64-v2 e GPU com Direct3D 12 para a configuração predefinida. Testado em Windows 11 com Radeon RX 6800 XT. A validação abrangeu menus, condução e opções em pausa. Faltam testes exaustivos de pistas, modos e hardware. Preserva a pasta hdd ao atualizar e consulta logs em caso de falha.
+Usa Windows x64, CPU compatível com x86-64-v2 e GPU com Direct3D 12 para a configuração predefinida. Testado em Windows 11 com Radeon RX 6800 XT. Os testes de diagnóstico percorreram segmentos das 30 pistas, incluindo quatro noturnas. O estilo Remaster utiliza comandos e geometria nativos do PC. O projeto conserva a interface com o jogo recompilado, a leitura dos formatos da Xbox e caminhos de compatibilidade. A cobertura dos testes é parcial e pode variar com o hardware.
 
 Ver [compilação e distribuição](docs/BUILD.md) e [créditos](NOTICE.md).

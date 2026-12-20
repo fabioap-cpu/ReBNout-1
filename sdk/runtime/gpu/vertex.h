@@ -31,6 +31,43 @@ struct VertexElement {
     uint16_t offset = 0;
 };
 
+// The producer validates the title's primitive once. The numeric values are
+// also used by capture and by the legacy Draw interface.
+enum class MeshPrimitive : uint8_t {
+    Points = 1, Lines, LineLoop, LineStrip, Triangles, TriangleStrip, Fan, Quads, QuadStrip, Polygon,
+};
+
+// A value stored in the render queue. Stream addresses refer to the fenced
+// vertex storage, never to mutable resource headers or to the queue itself.
+// Indices travel separately as a byte offset into the owning batch.
+struct NativeMesh {
+    enum class Encoding : uint8_t { Unknown, Colour, NormalShort, Float, Byte, Short, Packed, Float2H };
+    struct Stream {
+        const uint8_t* data = nullptr;
+        uint32_t stride = 0;
+    };
+    struct Attribute {
+        uint32_t offset = 0;
+        uint8_t slot = 0, format = 0;  // stream slot and DXGI format
+        Encoding encoding = Encoding::Unknown;  // CPU conversion only
+        uint8_t components = 0;
+    };
+
+    MeshPrimitive primitive = MeshPrimitive::Triangles;
+    bool pretransformed = false, convert = false;
+    uint8_t stream_count = 0;
+    uint16_t regs = 0;
+    bool countSamples = false;  // occlusion query state at submission
+    uint32_t first = 0, count = 0, base_vertex = 0;
+    uint64_t decode = 0;
+    std::array<Stream, 16> streams{};
+    std::array<Attribute, 16> attributes{};
+};
+
+// Capture the declaration, stream bindings and base vertex on the producing
+// thread. This reads the header's data word, never the vertices themselves.
+bool CaptureNativeMesh(const State& s, uint32_t prim, uint32_t first, uint32_t count, NativeMesh& mesh);
+
 // one draw's vertices and indices as the input assembler takes them
 struct Assembled {
     std::vector<float> vertices;    // converted path: vertex_count * regs * 4
@@ -54,6 +91,9 @@ struct Assembled {
 
 // the FVF bits translated to the register layout the XDK's declarations use
 void FvfInputs(uint32_t fvf, VertexShader& out);
+
+// The native consumer needs neither the title's state nor its memory map.
+bool Assemble(const NativeMesh& mesh, const uint8_t* indices, Assembled& out);
 
 // false when there is nothing to draw
 // indices: the title's 16 bit indices, null for an unindexed draw

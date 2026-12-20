@@ -24,12 +24,15 @@ inline const char* RendererName(Renderer r) {
 }
 Renderer DefaultRenderer();  // Vulkan on Wine and Proton, Direct3D 12 where it runs, else Direct3D 11
 
+enum class VisualStyle : uint32_t { Original, Remaster };
+
 struct Settings {
     DisplayMode display_mode = DisplayMode::Borderless;
     uint32_t width = 0, height = 0;  // 0 is the desktop mode
     uint32_t render_percent = 100;   // of the output height
     uint32_t ssaa = 1;
     uint32_t car_shadows = 1; // 0 off, 1 game, 2 filtered
+    VisualStyle visual_style = VisualStyle::Original;
     uint32_t aniso = 0;              // 0 as the game asks
     Renderer renderer = DefaultRenderer();  // one that fails to start, or loses the GPU, gives way to the others
     bool custom_textures = true;     // images in textures\replacement\ beside the exe replace the game's

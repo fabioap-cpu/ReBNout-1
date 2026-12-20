@@ -5,8 +5,17 @@
 
 #include "app/app.h"
 #include "gpu/state.h"
+#include "gpu/vertex.h"
 
 namespace gpu {
+
+struct NativeDrawPacket;
+using VertexConstants = std::array<std::array<float, 4>, 192>;
+
+struct ClearView {
+    Surface rt, zs;
+    Viewport viewport;
+};
 
 // D3DCLEAR flags as the XDK defines them
 enum : uint32_t {
@@ -25,6 +34,18 @@ public:
                        uint32_t stencil) = 0;
     // indices: the title's 16 bit indices, null for non indexed draws, then start is the first vertex
     virtual void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) = 0;
+    // Only opt in when stream bindings are consumed from NativeMesh. This
+    // capability is queried on the producer thread, before queue submission.
+    virtual bool AcceptsNativeMeshes() const { return false; }
+    // A renderer accepting native frames consumes a complete draw and clear
+    // stream. The producer latches its choice once per frame, in queue order.
+    virtual bool WantsDrawPackets() const { return false; }
+    virtual void BeginPacketFrame(bool) {}
+    virtual void DrawPacket(const NativeDrawPacket&, const VertexConstants&, const NativeMesh&, const uint8_t*) {}
+    virtual void ClearPacket(const ClearView&, uint32_t, const uint8_t*, uint32_t, uint32_t, float, uint32_t) {}
+    virtual void DrawMesh(const State& s, const NativeMesh& mesh, const uint8_t* indices) {
+        Draw(s, uint32_t(mesh.primitive), mesh.first, mesh.count, indices);
+    }
     // src_kx, src_ky: the source's guest pixels per pixel of its image, above 1 where the console's frame buffer is
     // multisampled or drawn scaled down
     virtual void Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects_va,

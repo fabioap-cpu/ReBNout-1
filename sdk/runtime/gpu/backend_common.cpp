@@ -1,4 +1,7 @@
 #include "gpu/backend_common.h"
+#ifdef BO2_LOCAL_STAGES
+#include "gpu/burnout/NativeUniforms.h"
+#endif
 
 #include <d3d12.h>
 #include <wrl/client.h>
@@ -69,16 +72,23 @@ constexpr float kFogTableLinear = 3.0f;
 
 constexpr float kGlowBoxTexels = 3.0f;  // console texels across the box each wide tap averages
 
-void FillTexelConstants(int i, const TextureDesc& d, const StageInfo& stages, DrawConstants& c) {
-    c.texsize[i][0] = float(d.width);
-    c.texsize[i][1] = float(d.height);
-    if (!stages.rt[i]) return;
-    float k = stages.k[i];
+struct ImageFootprint {
+    uint32_t width, height;
+    float scale, wide;
+};
+
+ImageFootprint Footprint(int i, const TextureDesc& d, const StageInfo& stages) {
+    return {d.width, d.height, stages.k[i], stages.rt[i] ? stages.wide[i] : 0.0f};
+}
+
+void FillTexelConstants(int i, const ImageFootprint& image, DrawConstants& c) {
+    c.texsize[i][0] = float(image.width);
+    c.texsize[i][1] = float(image.height);
     // a 3 console texel box per tap keeps the console chain's glow width and brightness
-    if (stages.wide[i] > 0) {
-        float n = std::ceil(kGlowBoxTexels * stages.wide[i] * 0.5f);
-        c.spread[i][0] = kGlowBoxTexels / (n * float(d.width) * k);
-        c.spread[i][1] = kGlowBoxTexels / (n * float(d.height) * k);
+    if (image.wide > 0) {
+        float n = std::ceil(kGlowBoxTexels * image.wide * 0.5f);
+        c.spread[i][0] = kGlowBoxTexels / (n * float(image.width) * image.scale);
+        c.spread[i][1] = kGlowBoxTexels / (n * float(image.height) * image.scale);
         c.spread[i][2] = n;
     }
 }
@@ -401,7 +411,7 @@ void KeyBlend(const State& s, PsoKey& k) {
     k.wmask = ((cw >> 16) & 1) | ((cw >> 8) & 1) << 1 | (cw & 1) << 2 | ((cw >> 24) & 1) << 3;
 }
 
-void KeyDepthStencil(const State& s, const Assembled& a, const TargetBase* ds, PsoKey& k) {
+void KeyDepthStencil(const State& s, Topology topology, const TargetBase* ds, PsoKey& k) {
     k.zen = s.rs[kRsZEnable] != 0;
     if (k.zen) {
         k.zwrite = SimpleState(s, kMZWriteEnable) != 0;
@@ -417,12 +427,12 @@ void KeyDepthStencil(const State& s, const Assembled& a, const TargetBase* ds, P
         k.spass = SimpleState(s, kMStencilPass);
     }
     // polygon offset: the slope here, toward the camera is up on reversed depth; the units are in ReversedDepthHlsl
-    if (OffsetsPolygons(s, a.topology)) k.zslope = -HostSlopeScale(s, ds);
+    if (OffsetsPolygons(s, topology)) k.zslope = -HostSlopeScale(s, ds);
 }
 
-void KeyRasterizer(const State& s, const Assembled& a, PsoKey& k) {
+void KeyRasterizer(const State& s, Topology topology, PsoKey& k) {
     uint32_t cull = s.rs[kRsCullMode];
-    k.cull = cull != 0 && a.topology == Topology::Triangles;
+    k.cull = cull != 0 && topology == Topology::Triangles;
     k.ccw = cull == kCullCw;  // culling clockwise leaves counter clockwise as the front
     k.fill = s.rs[kRsFillMode];
 }
@@ -466,10 +476,16 @@ void FillCombinerConstants(const State& s, DrawConstants& c) {
     Color(s.rs[kRsTextureFactor], c.tfactor);
 }
 
-void FillTextureConstants(const State& s, const StageInfo& stages, float rt_shift, DrawConstants& c) {
+void FillTextureConstants(const State& s, const StageInfo& stages, float rt_shift, DrawConstants& c,
+                          const DrawTextureBindings* images) {
     for (int i = 0; i < 4; i++) {
-        TextureDesc d;
-        if (s.textures[size_t(i)] && Describe(s.textures[size_t(i)], d)) FillTexelConstants(i, d, stages, c);
+        if (images) {
+            const auto& image = (*images)[i];
+            if (image) FillTexelConstants(i, Footprint(i, image.desc, stages), c);
+        } else {
+            TextureDesc d;
+            if (Describe(s.textures[size_t(i)], d)) FillTexelConstants(i, Footprint(i, d, stages), c);
+        }
         // Burnout 2 projects the vehicle mask by subtracting destination-colour times mask.
         if (i == 0 && stages.rt[i] && !s.ps && c.texsize[0][0] == 256 && c.texsize[0][1] == 256 &&
             SimpleState(s, kMBlendEnable) && SimpleState(s, kMSrcBlend) == 0x306 &&
@@ -486,15 +502,30 @@ void FillTextureConstants(const State& s, const StageInfo& stages, float rt_shif
     }
 }
 
-void FillTransformConstants(const State& s, GuestExtent size, DrawConstants& c) {
-    uint32_t gw = size.w;
-    uint32_t gh = size.h;
+namespace {
+
+struct MeshProjection {
+    const std::array<float, 16>& world;
+    const std::array<float, 16>& view;
+    const std::array<float, 16>& projection;
+    const Viewport& viewport;
+    GuestExtent target;
+};
+
+MeshProjection ProjectionFor(const State& s, GuestExtent size) {
+    return {s.transforms[kTsWorld], s.transforms[kTsView], s.transforms[kTsProjection], s.viewport, size};
+}
+
+// Both banks use the same positions and view-space depth. Only the original
+// lighting path needs the inverse transpose of the untransposed world-view.
+void FillPositionConstants(const MeshProjection& mesh, float (&wv)[16], DrawConstants& c) {
+    uint32_t gw = mesh.target.w;
+    uint32_t gh = mesh.target.h;
     // world, view, projection, then the viewport inside the target
-    float wv[16];
     float wvp[16];
-    MatMul(s.transforms[kTsWorld].data(), s.transforms[kTsView].data(), wv);
-    MatMul(wv, s.transforms[kTsProjection].data(), wvp);
-    const auto& v = s.viewport;
+    MatMul(mesh.world.data(), mesh.view.data(), wv);
+    MatMul(wv, mesh.projection.data(), wvp);
+    const auto& v = mesh.viewport;
     float sx = float(v.w) / gw;
     float sy = float(v.h) / gh;
     float ox = (2.0f * v.x + v.w) / gw - 1;
@@ -504,6 +535,121 @@ void FillTransformConstants(const State& s, GuestExtent size, DrawConstants& c) 
     MatMul(wvp, vpm, full);
     Transpose(full, c.wvp);
     Transpose(wv, c.wv);
+}
+
+#ifdef BO2_LOCAL_STAGES
+// The four ARGB inputs used by the tinted and reflective variants of
+// RemasterVehicle.hlsl. Preserve the shared constant-buffer layout.
+struct VehicleColours {
+    uint32_t tint, reflectionWeight, opacityBias, coverage;
+};
+
+void FillVehicleColours(const VehicleColours& colours, DrawConstants& c) {
+    Color(colours.tint, c.pc[2]);
+    Color(colours.reflectionWeight, c.pc[6]);
+    Color(colours.opacityBias, c.pc[8]);
+    Color(colours.coverage, c.pc[16]);
+}
+#endif
+
+}  // namespace
+
+#ifdef BO2_LOCAL_STAGES
+void FillRemasterConstants(const State& s, const DrawShaders& sh, GuestExtent size, const StageInfo& stages,
+                           const TextureDesc& colourMap, float rt_shift, DrawConstants& c) {
+    if (s.ps) {
+        FillVehicleColours({SimpleState(s, kMPsConstant0 + 4), SimpleState(s, kMPsConstant0 + 12),
+                            SimpleState(s, kMPsConstant0 + 16), SimpleState(s, kMPsFinalConstant0)}, c);
+    }
+    // Fragment.hlsl only needs the colour map's footprint. The optional
+    // environment cube uses a direction and has no texel-space coordinates.
+    if (stages.info[0].kind != kTexNone) FillTexelConstants(0, Footprint(0, colourMap, stages), c);
+    if (stages.rt[0]) c.rtshift[0] = rt_shift;
+    if (sh.fixed_transform) {
+        float wv[16];
+        FillPositionConstants(ProjectionFor(s, size), wv, c);
+    }
+}
+
+NativeUniforms CaptureNativeUniforms(const State& s, const DrawShaders& sh, Topology topology, bool viewportOffset) {
+    NativeUniforms inputs;
+    inputs.diffuse = s.current_diffuse;
+    inputs.points = topology == Topology::Points;
+    inputs.viewportOffset = !sh.prog || viewportOffset;
+    inputs.depthScale = s.zscale;
+    inputs.alphaReference = uint8_t(SimpleState(s, kMAlphaRef) & 0xff);
+    inputs.alphaTest = SimpleState(s, kMAlphaTestEnable) ? uint8_t(CmpFunc(SimpleState(s, kMAlphaFunc)) - 1)
+                                                       : uint8_t(kAlphaTestAlways);
+    inputs.shadowTest = uint8_t(CmpFunc(s.rs[kRsShadowFunc]) - 1);
+    inputs.specular = s.rs[kRsSpecularEnable] != 0;
+
+    inputs.fogColour = s.rs[kRsFogColor];
+    inputs.fogEnabled = s.rs[kRsFogEnable] != 0;
+    if (inputs.fogEnabled) {
+        const auto mode = s.rs[kRsFogTableMode];
+        if (sh.prog && mode == kFogTableNone)
+            inputs.fog = {1, 0, 0, kFogTableLinear};
+        else
+            inputs.fog = {Bits(s.rs[kRsFogStart]), Bits(s.rs[kRsFogEnd]), Bits(s.rs[kRsFogDensity]), float(mode)};
+    }
+
+    if (OffsetsPolygons(s, topology)) inputs.offsetUnits = Bits(SimpleState(s, kMDepthOffset));
+    inputs.wBuffer = s.rs[kRsZEnable] == kZUseW;
+    if (inputs.wBuffer) {
+        const auto range = DrawWRange(s, sh.prog);
+        inputs.nearW = range.near_w;
+        inputs.farW = range.far_w;
+    }
+    if (s.ps) {
+        inputs.vehicle = NativeUniforms::Vehicle{SimpleState(s, kMPsConstant0 + 4), SimpleState(s, kMPsConstant0 + 12),
+                                                SimpleState(s, kMPsConstant0 + 16), SimpleState(s, kMPsFinalConstant0)};
+    }
+    if (sh.fixed_transform) {
+        inputs.position.emplace(s.transforms[kTsWorld], s.transforms[kTsView], s.transforms[kTsProjection], s.viewport);
+    }
+    return inputs;
+}
+
+void FillNativeUniforms(const NativeUniforms& inputs, const DrawShaders& sh, GuestExtent size,
+                        const StageInfo& stages, const TextureDesc& colourMap, float targetScale, DrawConstants& c) {
+    std::memcpy(c.current_diffuse, inputs.diffuse.data(), sizeof(c.current_diffuse));
+    c.projection[0] = 1;
+    c.surf[0] = float(size.w);
+    c.surf[1] = float(size.h);
+    c.surf[2] = 1.0f / inputs.depthScale;
+    if (inputs.points) c.surf[3] = targetScale;
+    Color(inputs.fogColour, c.fog_color);
+    c.misc[0] = float(inputs.alphaReference);
+    c.misc[1] = float(inputs.alphaTest);
+    c.misc[2] = float(inputs.shadowTest);
+    c.misc[3] = inputs.specular ? 1.0f : 0.0f;
+    if (inputs.fogEnabled) std::memcpy(c.fog, inputs.fog.data(), sizeof(c.fog));
+
+    if (inputs.wBuffer) {
+        c.zparams[0] = inputs.nearW / (inputs.farW - inputs.nearW);
+        c.zparams[1] = inputs.farW;
+        c.zparams[2] = sh.prog ? inputs.offsetUnits : inputs.offsetUnits * inputs.farW / inputs.depthScale;
+    } else {
+        c.zparams[2] = inputs.offsetUnits / inputs.depthScale;
+    }
+
+    if (inputs.vehicle) {
+        const auto& v = *inputs.vehicle;
+        FillVehicleColours({v.tint, v.reflectionWeight, v.opacityBias, v.coverage}, c);
+    }
+    if (stages.info[0].kind != kTexNone) FillTexelConstants(0, Footprint(0, colourMap, stages), c);
+    if (stages.rt[0]) c.rtshift[0] = inputs.viewportOffset ? -0.5f * targetScale : 0.0f;
+    if (inputs.position) {
+        const auto& p = *inputs.position;
+        float wv[16];
+        FillPositionConstants({p.world, p.view, p.projection, p.viewport, size}, wv, c);
+    }
+}
+#endif
+
+void FillTransformConstants(const State& s, GuestExtent size, DrawConstants& c) {
+    float wv[16];
+    FillPositionConstants(ProjectionFor(s, size), wv, c);
     // normals take the inverse transpose of the upper 3x3
     float n[16] = {};
     InverseTranspose3x3(wv, n);
@@ -692,17 +838,17 @@ float RenderTargetShift(const State& s, const DrawShaders& sh, float target_scal
 }
 
 // viewport covers the target, the guest viewport is in the shader; the scissor clips to it in w x h host pixels
-RECT ViewportScissorRect(const State& s, uint32_t gw, float w, float h) {
+RECT ViewportScissorRect(const Viewport& viewport, const uint32_t* clip, uint32_t gw, float w, float h) {
     float sc = w / gw;
-    LONG x0 = LONG(s.viewport.x * sc);
-    LONG y0 = LONG(s.viewport.y * sc);
-    LONG x1 = LONG((s.viewport.x + s.viewport.w) * sc);
-    LONG y1 = LONG((s.viewport.y + s.viewport.h) * sc);
-    if (s.scissor_count) {
-        x0 = std::max(x0, LONG(s.scissors[0] * sc));
-        y0 = std::max(y0, LONG(s.scissors[1] * sc));
-        x1 = std::min(x1, LONG(s.scissors[2] * sc));
-        y1 = std::min(y1, LONG(s.scissors[3] * sc));
+    LONG x0 = LONG(viewport.x * sc);
+    LONG y0 = LONG(viewport.y * sc);
+    LONG x1 = LONG((viewport.x + viewport.w) * sc);
+    LONG y1 = LONG((viewport.y + viewport.h) * sc);
+    if (clip) {
+        x0 = std::max(x0, LONG(clip[0] * sc));
+        y0 = std::max(y0, LONG(clip[1] * sc));
+        x1 = std::min(x1, LONG(clip[2] * sc));
+        y1 = std::min(y1, LONG(clip[3] * sc));
     }
     return {std::clamp<LONG>(x0, 0, LONG(w)), std::clamp<LONG>(y0, 0, LONG(h)), std::clamp<LONG>(x1, 0, LONG(w)),
             std::clamp<LONG>(y1, 0, LONG(h))};

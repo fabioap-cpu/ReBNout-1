@@ -7,6 +7,9 @@
 #include <map>
 
 #include "kernel/disc.h"
+#ifdef BO2_LOCAL_STAGES
+#include "gpu/burnout/remaster/Materials.h"
+#endif
 #include "kernel/kernel.h"
 #include "kernel/exports.h"
 
@@ -491,6 +494,15 @@ static uint32_t Transfer(const Args& a, bool write, uint32_t pages) {
         size_t done = f->entry ? MountedDisc()->Read(*f->entry, pos + n, HostPtr(at), chunk, f->unbuffered && !(pos % 2048) && !(len % 2048))
                       : write  ? std::fwrite(HostPtr(at), 1, chunk, f->fp)
                                : std::fread(HostPtr(at), 1, chunk, f->fp);
+#ifdef BO2_LOCAL_STAGES
+        // A PSS directory resides in the first block. The world stream
+        // carries a light table at the start of each 240 KiB sector.
+        if (!write && !pages && !n && done) {
+            if (!pos) gpu::remaster::observeTrackRead(f->xbox, at, HostPtr(at), done);
+            if (done >= 0x920 && pos % gpu::remaster::worldSectorSize == 0)
+                gpu::remaster::observeWorldRead(f->xbox, pos, HostPtr(at), done);
+        }
+#endif
         n += uint32_t(done);
         if (done < chunk) break;
     }

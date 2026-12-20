@@ -152,9 +152,16 @@ struct Viewport {
     float min_z = 0, max_z = 1;
 };
 
+// The largest encoded dimension is 1 << 15. Zero means this surface
+// arrived without an immutable snapshot, so the live header still applies.
+struct SurfaceExtent {
+    uint16_t width = 0, height = 0;
+};
+
 struct Surface {
     uint32_t header = 0;  // guest D3DSurface
     uint32_t data = 0, format = 0, size = 0;
+    SurfaceExtent queuedExtent{};  // dimensions at submission, independent of the earlier binding
 };
 
 struct State {

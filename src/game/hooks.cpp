@@ -79,6 +79,18 @@ List *Options(uint8_t *base, uint32_t self) {
     auto list = X86_PTR(List, tabs->rows) + tabs->selected;
     return list->rows == self + 0x100 ? list : nullptr;
 }
+// The art direction is independent of the quality preset and the output size.
+bool CanChangeStyle() {
+#ifdef BO2_LOCAL_STAGES
+    return draft.renderer == app::Renderer::D3D12 && ::burnout::NativeOption("BO2_NATIVE_MATERIALS");
+#else
+    return false;
+#endif
+}
+const char* StyleLabel() {
+    if (!CanChangeStyle()) return "DX12 only";
+    return draft.visual_style == app::VisualStyle::Remaster ? "Style Remaster" : "Style Original";
+}
 void Refresh(uint8_t *base, List *list) {
     dirty = true;
     auto rows = X86_PTR(Row, list->rows);
@@ -91,18 +103,19 @@ void Refresh(uint8_t *base, List *list) {
         rows[i] = {addr, 0, 0, 0};
     };
     if (page == 2) {
-        list->count = 3;
-        label(0, "Mode  %s", screenNames[unsigned(draft.display_mode)]);
-        label(1, "Scale  %u%%", draft.render_percent);
-        label(2, "Back");
+        list->count = 4;
+        if (draft.width)
+            label(0, "Resolution  %u x %u", draft.width, draft.height);
+        else
+            label(0, "Resolution  Auto");
+        label(1, "Mode  %s", screenNames[unsigned(draft.display_mode)]);
+        label(2, "Scale  %u%%", draft.render_percent);
+        label(3, "Back");
     } else {
         list->count = 7;
         int n = ProfileIndex();
         label(0, "Preset  %s %u%%", n < 0 ? "Custom" : profiles[n].name, draft.render_percent);
-        if (draft.width)
-            label(1, "Resolution  %u x %u", draft.width, draft.height);
-        else
-            label(1, "Resolution  Auto");
+        label(1, StyleLabel());
         if (draft.ssaa == 1)
             label(2, "SSAA  Off");
         else
@@ -125,21 +138,35 @@ void Leave(uint8_t *base, List *list) {
     page = 0;
     editing = false;
 }
-void Adjust(bool display, unsigned row, int dir) {
-    if (display) {
-        if (row >= 2) return;
-        if (row == 0)
-            draft.display_mode = app::DisplayMode(Next(screenNames, unsigned(draft.display_mode), dir));
-        if (row == 1)
-            draft.render_percent = Cycle(scales, draft.render_percent, dir);
-    } else if (row == 0) {
+enum class Setting { Preset, Style, Antialiasing, Filtering, Shadows, Resolution, Mode, Scale };
+constexpr Setting mainItems[] = {Setting::Preset, Setting::Style, Setting::Antialiasing,
+                                 Setting::Filtering, Setting::Shadows};
+constexpr Setting qualityItems[] = {Setting::Preset, Setting::Antialiasing, Setting::Filtering, Setting::Shadows};
+constexpr Setting displayItems[] = {Setting::Resolution, Setting::Mode, Setting::Scale};
+
+void Adjust(Setting item, int dir) {
+    switch (item) {
+    case Setting::Mode:
+        draft.display_mode = app::DisplayMode(Next(screenNames, unsigned(draft.display_mode), dir));
+        break;
+    case Setting::Scale:
+        draft.render_percent = Cycle(scales, draft.render_percent, dir);
+        break;
+    case Setting::Style:
+        if (!CanChangeStyle()) return;
+        draft.visual_style = draft.visual_style == app::VisualStyle::Original
+            ? app::VisualStyle::Remaster : app::VisualStyle::Original;
+        break;
+    case Setting::Preset: {
         int n = ProfileIndex();
         auto q = profiles[n < 0 ? (dir > 0 ? 0 : std::size(profiles) - 1) : Next(profiles, n, dir)];
         draft.render_percent = q.scale;
         draft.ssaa = q.aa;
         draft.aniso = q.af;
         draft.car_shadows = q.shadows;
-    } else if (row == 1) {
+        break;
+    }
+    case Setting::Resolution: {
         unsigned i = 0;
         for (unsigned j = 0; j < std::size(modes); ++j)
             if (modes[j].width == draft.width && modes[j].height == draft.height)
@@ -147,13 +174,18 @@ void Adjust(bool display, unsigned row, int dir) {
         auto m = modes[Next(modes, i, dir)];
         draft.width = m.width;
         draft.height = m.height;
-    } else if (row == 2)
+        break;
+    }
+    case Setting::Antialiasing:
         draft.ssaa = Cycle(aa, draft.ssaa, dir);
-    else if (row == 3)
+        break;
+    case Setting::Filtering:
         draft.aniso = Cycle(af, draft.aniso, dir);
-    else if (row == 4)
+        break;
+    case Setting::Shadows:
         draft.car_shadows = Next(shadowNames, draft.car_shadows, dir);
-    else return;
+        break;
+    }
     // Publish the last change at the next host frame boundary.
     std::lock_guard lock(changes);
     saved = draft;
@@ -162,7 +194,7 @@ void Adjust(bool display, unsigned row, int dir) {
 
 void Change(uint8_t *base, List *list, int dir, bool confirm) {
     auto row = list->selected;
-    if (page == 2 && row == 2 && confirm) {
+    if (page == 2 && row == std::size(displayItems) && confirm) {
         page = 1;
         list->selected = 5;
     } else if (page == 1 && row == 5 && confirm) {
@@ -171,8 +203,10 @@ void Change(uint8_t *base, List *list, int dir, bool confirm) {
     } else if (page == 1 && row == 6 && confirm) {
         Leave(base, list);
         return;
-    } else {
-        Adjust(page == 2, row, dir);
+    } else if (page == 2 && row < std::size(displayItems)) {
+        Adjust(displayItems[row], dir);
+    } else if (page == 1 && row < std::size(mainItems)) {
+        Adjust(mainItems[row], dir);
     }
     Refresh(base, list);
 }
@@ -202,6 +236,7 @@ void CommitGraphics(double) {
     g.ssaa = saved.ssaa;
     g.aniso = saved.aniso;
     g.car_shadows = saved.car_shadows;
+    g.visual_style = saved.visual_style;
     app::Save();
     if (resize)
         app::ApplyDisplay();
@@ -350,7 +385,7 @@ void PauseLabels(uint8_t* base, List* list) {
     if (page == OptionsPage) {
         add("Game Options"); add("Graphics"); add("Back");
     } else if (page == GraphicsPage) {
-        add("Quality"); add("Display"); add("Back");
+        add("Quality"); add("Display"); add(StyleLabel()); add("Back");
     } else if (page == QualityPage) {
         int n = ProfileIndex();
         add("%s %u%%", n < 0 ? "Custom" : profiles[n].name, draft.render_percent);
@@ -419,22 +454,23 @@ X86_FUNC(sub_00047AE0) {
             list->selected=0;
         }
     } else if (page == GraphicsPage) {
-        if (cancel || (confirm && row==2)) {
+        if (cancel || (confirm && row + 1 == list->count)) {
             page=OptionsPage;
             list->selected=1;
         } else if (confirm && row<2) {
             page=row==0 ? QualityPage : DisplayPage;
             list->selected=0;
+        } else if (row == 2 && (confirm || dir)) {
+            Adjust(Setting::Style, confirm ? 1 : dir);
         }
     } else if (cancel || (confirm && row + 1 == list->count)) {
         list->selected=page==QualityPage ? 0 : 1;
         page=GraphicsPage;
     } else if (row + 1 < list->count) {
-        constexpr unsigned quality[] = {0, 2, 3, 4};
-        if (page == QualityPage && row < std::size(quality))
-            Adjust(false, quality[row], confirm ? 1 : dir);
-        else if (page == DisplayPage && row < 3)
-            Adjust(row != 0, row ? row - 1 : 1, confirm ? 1 : dir);
+        if (page == QualityPage && row < std::size(qualityItems))
+            Adjust(qualityItems[row], confirm ? 1 : dir);
+        else if (page == DisplayPage && row < std::size(displayItems))
+            Adjust(displayItems[row], confirm ? 1 : dir);
     }
     if (pauseOwner) PauseLabels(base,list);
     BindPause(ctx,base,self,pauseOwner ? pauseList : self+4);

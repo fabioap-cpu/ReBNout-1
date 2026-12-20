@@ -71,6 +71,9 @@ void Load() {
     s.ssaa = t["ssaa"].value_or(1u);
     if (s.ssaa != 2 && s.ssaa != 4) s.ssaa = 1;
     s.car_shadows = std::min(t["car_shadows"].value_or(1u), 2u);
+    // Older files and unknown values retain the original renderer.
+    s.visual_style = t["visual_style"].value_or(std::string()) == "remaster"
+        ? VisualStyle::Remaster : VisualStyle::Original;
     s.aniso = std::min(s.aniso, 16u);
     s.renderer = ParseRenderer(t, s.renderer);
     s.custom_textures = t["custom_textures"].value_or(s.custom_textures);
@@ -96,6 +99,7 @@ toml::table Table() {
                   {"render_percent", int64_t(s.render_percent)},
                   {"ssaa", int64_t(s.ssaa)},
                   {"car_shadows", int64_t(s.car_shadows)},
+                  {"visual_style", s.visual_style == VisualStyle::Remaster ? "remaster" : "original"},
                   {"anisotropic_filtering", int64_t(s.aniso)},
                   {"renderer", kRenderers[uint32_t(s.renderer)]},
                   {"custom_textures", s.custom_textures},

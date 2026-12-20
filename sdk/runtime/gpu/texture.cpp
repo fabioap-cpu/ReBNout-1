@@ -123,9 +123,16 @@ uint8_t Expand4(uint32_t v) { return uint8_t(v * 17); }
 uint8_t Clamp255(int v) { return uint8_t(v < 0 ? 0 : v > 255 ? 255 : v); }
 
 // one texel to B, G, R, A
+// The last pixel can border an unmapped page. Load only the word used by
+// this format, including on the smallest mip and on unaligned subviews.
+template<typename T>
+T ReadTexelWord(const uint8_t* p) {
+    T value;
+    std::memcpy(&value, p, sizeof(value));
+    return value;
+}
+
 void Texel(uint32_t fmt, const uint8_t* p, uint8_t* o) {
-    uint16_t s16;
-    std::memcpy(&s16, p, 2);
     switch (fmt) {
         case 0x00: case 0x13:
             o[0] = o[1] = o[2] = p[0];
@@ -142,30 +149,38 @@ void Texel(uint32_t fmt, const uint8_t* p, uint8_t* o) {
             o[0] = o[1] = o[2] = p[0];
             o[3] = p[1];
             break;
-        case 0x02: case 0x10:
+        case 0x02: case 0x10: {
+            const auto s16 = ReadTexelWord<uint16_t>(p);
             o[0] = Expand5(s16 & 31);
             o[1] = Expand5((s16 >> 5) & 31);
             o[2] = Expand5((s16 >> 10) & 31);
             o[3] = (s16 & 0x8000) ? 255 : 0;
             break;
-        case 0x03: case 0x1C:
+        }
+        case 0x03: case 0x1C: {
+            const auto s16 = ReadTexelWord<uint16_t>(p);
             o[0] = Expand5(s16 & 31);
             o[1] = Expand5((s16 >> 5) & 31);
             o[2] = Expand5((s16 >> 10) & 31);
             o[3] = 255;
             break;
-        case 0x04: case 0x1D:
+        }
+        case 0x04: case 0x1D: {
+            const auto s16 = ReadTexelWord<uint16_t>(p);
             o[0] = Expand4(s16 & 15);
             o[1] = Expand4((s16 >> 4) & 15);
             o[2] = Expand4((s16 >> 8) & 15);
             o[3] = Expand4(s16 >> 12);
             break;
-        case 0x05: case 0x11:
+        }
+        case 0x05: case 0x11: {
+            const auto s16 = ReadTexelWord<uint16_t>(p);
             o[0] = Expand5(s16 & 31);
             o[1] = Expand6((s16 >> 5) & 63);
             o[2] = Expand5(s16 >> 11);
             o[3] = 255;
             break;
+        }
         case 0x06: case 0x12:
             std::memcpy(o, p, 4);
             break;
@@ -191,18 +206,22 @@ void Texel(uint32_t fmt, const uint8_t* p, uint8_t* o) {
             o[2] = p[3];
             o[3] = p[0];
             break;
-        case 0x38: case 0x3D:
+        case 0x38: case 0x3D: {
+            const auto s16 = ReadTexelWord<uint16_t>(p);
             o[3] = (s16 & 1) ? 255 : 0;
             o[0] = Expand5((s16 >> 1) & 31);
             o[1] = Expand5((s16 >> 6) & 31);
             o[2] = Expand5(s16 >> 11);
             break;
-        case 0x39: case 0x3E:
+        }
+        case 0x39: case 0x3E: {
+            const auto s16 = ReadTexelWord<uint16_t>(p);
             o[3] = Expand4(s16 & 15);
             o[0] = Expand4((s16 >> 4) & 15);
             o[1] = Expand4((s16 >> 8) & 15);
             o[2] = Expand4(s16 >> 12);
             break;
+        }
         case 0x28: case 0x17:  // two channels, low byte then high byte
             o[2] = p[0];
             o[1] = p[1];
@@ -215,12 +234,14 @@ void Texel(uint32_t fmt, const uint8_t* p, uint8_t* o) {
             o[0] = p[0];
             o[3] = p[1];
             break;
-        case 0x27: case 0x37:
+        case 0x27: case 0x37: {
+            const auto s16 = ReadTexelWord<uint16_t>(p);
             o[2] = Expand5(s16 & 31);
             o[1] = Expand5((s16 >> 5) & 31);
             o[0] = Expand6(s16 >> 10);
             o[3] = 255;
             break;
+        }
         case 0x32: case 0x35:
             o[0] = o[1] = o[2] = p[1];
             o[3] = 255;
@@ -239,18 +260,16 @@ void Texel(uint32_t fmt, const uint8_t* p, uint8_t* o) {
 }
 
 float DepthTexel(uint32_t fmt, const uint8_t* p) {
-    uint32_t v;
-    uint16_t s;
-    std::memcpy(&v, p, 4);
-    std::memcpy(&s, p, 2);
     switch (fmt) {
-        case 0x2A: case 0x2E: return float(v >> 8) / 16777215.0f;
-        case 0x2C: case 0x30: return float(s) / 65535.0f;
+        case 0x2A: case 0x2E: return float(ReadTexelWord<uint32_t>(p) >> 8) / 16777215.0f;
+        case 0x2C: case 0x30: return float(ReadTexelWord<uint16_t>(p)) / 65535.0f;
         case 0x2B: case 0x2F: {  // unsigned, 8 bit exponent, 16 bit mantissa: a float32 missing its low bits
+            const auto v = ReadTexelWord<uint32_t>(p);
             uint32_t exponent = v >> 24, mantissa = (v >> 8) & 0xFFFF;
             return std::bit_cast<float>(exponent << 23 | mantissa << 7);
         }
         default: {  // unsigned, 4 bit exponent biased 7, 12 bit mantissa, over its max 511.9375
+            const auto s = ReadTexelWord<uint16_t>(p);
             uint32_t exponent = (s >> 12) + 120u, mantissa = s & 0xFFFu;
             return std::bit_cast<float>(exponent << 23 | mantissa << 11) / 511.9375f;
         }
@@ -284,12 +303,28 @@ const FormatInfo& Format(uint32_t f) {
     return f < table.size() ? *table[f] : kUnknown;
 }
 
-bool Describe(uint32_t header, TextureDesc& d) {
+static constexpr SurfaceExtent kDefaultSurface{640, 480};
+
+static bool IsImage(uint32_t common) {
+    const auto type = common & 0x70000;
+    return type == 0x40000 || type == 0x50000;  // texture or surface
+}
+
+static SurfaceExtent ImageExtent(uint32_t format, uint32_t size) {
+    if (size) return {uint16_t((size & 0xFFF) + 1), uint16_t(((size >> 12) & 0xFFF) + 1)};
+    return {uint16_t(1u << ((format >> 20) & 15)), uint16_t(1u << ((format >> 24) & 15))};
+}
+
+SurfaceExtent CaptureSurfaceExtent(std::span<const uint8_t, 20> snapshot) {
+    uint32_t words[5];
+    std::memcpy(words, snapshot.data(), sizeof(words));
+    return IsImage(words[0]) ? ImageExtent(words[3], words[4]) : kDefaultSurface;
+}
+
+static const FormatInfo* ReadTextureHeader(uint32_t header, TextureDesc& d) {
     using namespace kernel;
-    if (!header) return false;
-    uint32_t common = R32(header);
-    uint32_t type = common & 0x70000;  // 0x40000 texture, 0x50000 surface
-    if (type != 0x40000 && type != 0x50000) return false;
+    if (!header) return nullptr;
+    if (!IsImage(R32(header))) return nullptr;
     // D3DPixelContainer: Common, Data, Lock, Format, Size
     uint32_t fmt = R32(header + 12), size = R32(header + 16);
     // Cache only the decoded layout. Resource headers may be rewritten or
@@ -299,6 +334,7 @@ bool Describe(uint32_t header, TextureDesc& d) {
     struct LayoutSlot {
         uint64_t key;
         TextureDesc layout;
+        const FormatInfo* format;
     };
     static thread_local LayoutSlot layouts[64]{};
     const uint64_t key = (uint64_t(size) << 32) | fmt;
@@ -306,31 +342,52 @@ bool Describe(uint32_t header, TextureDesc& d) {
     if (key && slot.key == key) {
         d = slot.layout;
         d.data = mem::VirtualFromPhysical(R32(header + 4));
-        return true;
+        return slot.format;
     }
     d.data = 0;
     // Format: cube bit 2, dimensions bits 4 to 7, format 8 to 15, levels 16 to 19, log2 sizes from bit 20
     d.format = (fmt >> 8) & 0xFF;
+    const auto& info = Format(d.format);
     d.cube = fmt & 4;
     uint32_t dims = (fmt >> 4) & 0xF;
     d.levels = std::max<uint32_t>((fmt >> 16) & 0xF, 1);
+    const auto extent = ImageExtent(fmt, size);
+    d.width = extent.width;
+    d.height = extent.height;
     if (size) {
-        d.width = (size & 0xFFF) + 1;
-        d.height = ((size >> 12) & 0xFFF) + 1;
         d.pitch = ((size >> 24) + 1) * 64;
         d.depth = 1;
         d.levels = 1;
         d.linear = true;
     } else {
-        d.width = 1u << ((fmt >> 20) & 0xF);
-        d.height = 1u << ((fmt >> 24) & 0xF);
         d.depth = dims == 3 ? 1u << ((fmt >> 28) & 0xF) : 1;
-        d.linear = !Format(d.format).swizzled && !Format(d.format).compressed;
-        d.pitch = d.width * Format(d.format).bits / 8;
+        d.linear = !info.swizzled && !info.compressed;
+        d.pitch = d.width * info.bits / 8;
     }
-    slot = {key, d};
+    slot = {key, d, &info};
     d.data = mem::VirtualFromPhysical(R32(header + 4));
-    return true;
+    return &info;
+}
+
+bool Describe(uint32_t header, TextureDesc& d) {
+    return ReadTextureHeader(header, d) != nullptr;
+}
+
+TextureBinding ResolveTexture(uint32_t header) {
+    TextureBinding view;
+    view.format = ReadTextureHeader(header, view.desc);
+    return view;
+}
+
+const TextureBinding& DrawTextureBindings::resolve(size_t stage, uint32_t header, bool refresh) {
+    auto& slot = slots_[stage];
+    const uint64_t generation = header ? TextureWriteGeneration() : 0;
+    if (slot.header != header || slot.generation != generation || refresh) {
+        slot.image = ResolveTexture(header);
+        slot.header = header;
+        slot.generation = generation;
+    }
+    return slot.image;
 }
 
 bool DescribeSurface(const Surface& s, TextureDesc& d) {
@@ -338,21 +395,30 @@ bool DescribeSurface(const Surface& s, TextureDesc& d) {
     return Describe(s.header, d);
 }
 
-uint32_t LevelSize(const TextureDesc& d, uint32_t level) {
-    const FormatInfo& f = Format(d.format);
+static uint32_t BlockPitch(uint32_t width, const FormatInfo& format) {
+    return std::max(1u, (width + 3) / 4) * format.bits;
+}
+
+static uint32_t LevelBytes(const TextureDesc& d, uint32_t level, const FormatInfo& f) {
     if (d.linear) return d.pitch * d.height;
     uint32_t w = std::max(d.width >> level, 1u), h = std::max(d.height >> level, 1u), z = std::max(d.depth >> level, 1u);
-    if (f.compressed) return std::max(1u, (w + 3) / 4) * std::max(1u, (h + 3) / 4) * f.bits * z;
+    if (f.compressed) return BlockPitch(w, f) * std::max(1u, (h + 3) / 4) * z;
     return w * h * z * f.bits / 8;
 }
 
+uint32_t LevelSize(const TextureDesc& d, uint32_t level) {
+    return LevelBytes(d, level, Format(d.format));
+}
+
 uint32_t LevelOffset(const TextureDesc& d, uint32_t level) {
+    const auto& format = Format(d.format);
     uint32_t off = 0;
-    for (uint32_t l = 0; l < level; l++) off += LevelSize(d, l);
+    for (uint32_t l = 0; l < level; l++) off += LevelBytes(d, l, format);
     return off;
 }
 
-uint32_t FaceSize(const TextureDesc& d) { return (LevelOffset(d, d.levels) + 127) & ~127u; }
+static uint32_t AlignFace(uint32_t bytes) { return (bytes + 127) & ~127u; }
+uint32_t FaceSize(const TextureDesc& d) { return AlignFace(LevelOffset(d, d.levels)); }
 
 uint32_t TotalSize(const TextureDesc& d) { return d.cube ? FaceSize(d) * 6 : LevelOffset(d, d.levels); }
 
@@ -429,6 +495,46 @@ void DecodeLevel(const TextureDesc& d, uint32_t level, uint32_t face, const uint
             }
 }
 
+TextureUpload::TextureUpload(const TextureDesc& desc, const FormatInfo& format, const uint8_t* pixels,
+                             const uint32_t* palette)
+    : desc_(desc), pixels_(pixels), palette_(palette) {
+    // Linear ARGB stores BGRA bytes. XRGB still needs opaque alpha.
+    if (desc.linear && (desc.format == 0x12 || desc.format == 0x06) && format.host == Host::BGRA8 &&
+        !desc.cube && desc.depth == 1 && desc.levels == 1 && desc.pitch >= size_t(desc.width) * 4) {
+        storage_ = Storage::BgraRows;
+        return;
+    }
+
+    const bool nativeBlocks = format.host == Host::BC1 || format.host == Host::BC2 || format.host == Host::BC3;
+    if (!nativeBlocks || desc.linear || desc.levels > levels_.size()) return;
+    storage_ = Storage::Blocks;
+    uint32_t offset = 0;
+    for (uint32_t mip = 0; mip < desc.levels; ++mip) {
+        const auto width = std::max(desc.width >> mip, 1u);
+        const auto bytes = LevelBytes(desc, mip, format);
+        levels_[mip] = {offset, bytes, BlockPitch(width, format)};
+        offset += bytes;
+    }
+    if (desc.cube) faceStride_ = AlignFace(offset);
+}
+
+TextureRows TextureUpload::level(uint32_t face, uint32_t mip, bool requestCopy) {
+    if (!pixels_ || mip >= desc_.levels || face >= (desc_.cube ? 6u : 1u)) return {};
+    if (!requestCopy) {
+        if (storage_ == Storage::BgraRows)
+            return {{pixels_, size_t(desc_.pitch) * desc_.height}, desc_.pitch};
+        if (storage_ == Storage::Blocks) {
+            const auto& range = levels_[mip];
+            const auto* start = pixels_ + size_t(face) * faceStride_ + range.offset;
+            return {{start, range.size}, range.pitch};
+        }
+    }
+
+    uint32_t pitch;
+    DecodeLevel(desc_, mip, face, pixels_, palette_, decoded_, pitch);
+    return {decoded_, pitch};
+}
+
 uint32_t LinearColorFormat(uint32_t f) {
     switch (f) {
         case 0x06: return 0x12;
@@ -456,9 +562,19 @@ void SurfaceSize(const Surface& s, uint32_t& w, uint32_t& h) {
         w = d.width;
         h = d.height;
     } else {
-        w = 640;
-        h = 480;
+        w = kDefaultSurface.width;
+        h = kDefaultSurface.height;
     }
+}
+
+void QueuedSurfaceSize(const Surface& s, uint32_t& w, uint32_t& h, bool refresh) {
+    if (!refresh && s.header && s.queuedExtent.width && s.queuedExtent.height) {
+        w = s.queuedExtent.width;
+        h = s.queuedExtent.height;
+        return;
+    }
+    // A non-threaded submission, missing ring or header-mutating extension.
+    SurfaceSize(s, w, h);
 }
 
 void MarkDirty(uint32_t res) {
